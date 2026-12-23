@@ -1,0 +1,2 @@
+/// Tests for the `xxh3` package.
+namespace xxh3

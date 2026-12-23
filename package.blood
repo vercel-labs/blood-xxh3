@@ -1,0 +1,5 @@
+/// `xxh3`: pure-Blood implementation of the XXH3 non-cryptographic hash algorithm (64-bit and 128-bit).
+Package {
+    name: "xxh3"
+    version: "0.1.0"
+}
