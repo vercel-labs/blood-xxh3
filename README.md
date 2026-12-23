@@ -8,6 +8,13 @@ Pure-Blood implementation of the **XXH3** non-cryptographic hash algorithm (v0.8
 - **Zero-allocation hot paths:** all one-shot hashes, secret generation, `Digest128` binary codecs, and streaming hashers with default, seeded, or inline (`<= 192`-byte) custom secrets perform zero heap allocations (longer custom secrets spill to a `Vec<u8>`).
 - **Blood Lexicon compliant:** verified with `blood lint` under `"lexicon": true`.
 
+## Install
+
+```sh
+blood pkg add github:vercel-labs/blood-xxh3@v0.1.0 --name xxh3
+blood pkg lock
+```
+
 ## Usage
 
 ### One-shot 64-bit & 128-bit hashing
