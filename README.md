@@ -75,25 +75,38 @@ Measured on an **Apple M5 Pro** (`macOS arm64`, `blood 0.0.19`, `blood bench --h
 | `Hasher64` (64 KiB, 4 KiB chunks) | **1,727 ns** | **38.0 GB/s** | 7,571 |
 | `Hasher128` (64 KiB, 4 KiB chunks) | **1,735 ns** | **37.8 GB/s** | 7,572 |
 
-### Head-to-Head vs. Blood `std.hash` & Official C `xxhash.h`
+### vs. Official C `xxhash.h` (v0.8.5)
 
-Measured on the same Apple M5 Pro (`blood 0.0.19 -O3` and `clang -O3 -mcpu=native` with `XXH_INLINE_ALL`):
+Pure scalar Blood (`0 unsafe`, bounds-checked, `blood 0.0.19 -O3`) against [Cyan4973/xxHash](https://github.com/Cyan4973/xxHash) compiled with `clang -O3 -mcpu=native` (`XXH_INLINE_ALL`) on the same Apple M5 Pro. Ratios are `baseline / blood` (`> 1.00×` means Blood is faster):
 
-| Implementation | 16 B | 128 B | 240 B | 64 KiB One-Shot | 64 KiB Streaming (4 KiB chunks) |
+| Workload | Blood `xxh3` | C Scalar | vs. C Scalar | C NEON SIMD | vs. C NEON |
 |---|---:|---:|---:|---:|---:|
-| **`xxh3.hash64` / `Hasher64`** *(pure scalar Blood)* | **0.69 ns** | **46.5 GB/s (2.75 ns)** | **47.8 GB/s (5.02 ns)** | **41.3 GB/s** | **38.0 GB/s** |
-| **`xxh3.hash128` / `Hasher128`** *(pure scalar Blood)* | **1.37 ns** | **33.1 GB/s (3.87 ns)** | — | **40.9 GB/s** | **37.8 GB/s** |
-| Blood `std.hash.xxh64` / `Xxh64` | 2.00 ns | 20.3 GB/s (6.32 ns) | — | 27.8 GB/s | 26.5 GB/s |
-| Blood `std.hash.wyhash` | 1.80 ns | 18.8 GB/s (6.81 ns) | — | 8.9 GB/s | — |
-| Blood `std.hash.crc32c` | 2.76 ns | 5.9 GB/s (21.9 ns) | — | 7.5 GB/s | — |
-| Blood `std.hash.blake3` *(cryptographic)* | 51.2 ns | 0.84 GB/s (153 ns) | — | 3.6 GB/s | 1.85 GB/s |
-| Blood `std.hash.fnv1a` | 4.67 ns | 1.6 GB/s (79.4 ns) | — | 1.1 GB/s | — |
-| C `xxhash.h` Scalar (`-DXXH_VECTOR=XXH_SCALAR`) | 0.64 ns | 36.1 GB/s (3.55 ns) | 42.8 GB/s (5.61 ns) | 38.1 GB/s | 28.1 GB/s |
-| C `xxhash.h` NEON SIMD *(default arm64)* | 0.60 ns | 35.9 GB/s (3.56 ns) | 43.1 GB/s (5.57 ns) | 49.6 GB/s | 20.6 GB/s |
+| `hash64` (16 B) | 0.69 ns | 0.64 ns | 0.93× | 0.60 ns | 0.87× |
+| `hash64` (128 B) | **46.5 GB/s** *(2.75 ns)* | 36.1 GB/s *(3.55 ns)* | **1.29× faster** | 35.9 GB/s *(3.56 ns)* | **1.29× faster** |
+| `hash64` (240 B) | **47.8 GB/s** *(5.02 ns)* | 42.8 GB/s *(5.61 ns)* | **1.12× faster** | 43.1 GB/s *(5.57 ns)* | **1.11× faster** |
+| `hash64` (4 KiB) | **39.1 GB/s** *(104.7 ns)* | 38.0 GB/s *(107.9 ns)* | **1.03× faster** | 52.2 GB/s *(78.5 ns)* | 0.75× |
+| `hash64` (64 KiB) | **41.3 GB/s** *(1,585 ns)* | 38.1 GB/s *(1,722 ns)* | **1.09× faster** | 49.6 GB/s *(1,321 ns)* | 0.83× |
+| `hash128` (16 B) | 1.37 ns | 1.28 ns | 0.93× | 1.31 ns | 0.96× |
+| `hash128` (128 B) | **33.1 GB/s** *(3.87 ns)* | 29.9 GB/s *(4.28 ns)* | **1.11× faster** | 29.9 GB/s *(4.28 ns)* | **1.11× faster** |
+| `hash128` (4 KiB) | **38.4 GB/s** *(106.6 ns)* | 37.3 GB/s *(110.0 ns)* | **1.03× faster** | 52.2 GB/s *(78.5 ns)* | 0.74× |
+| `hash128` (64 KiB) | **40.9 GB/s** *(1,602 ns)* | 38.3 GB/s *(1,713 ns)* | **1.07× faster** | 49.6 GB/s *(1,323 ns)* | 0.83× |
+| `Hasher64` (64 KiB, 4 KiB chunks) | **38.0 GB/s** *(1,727 ns)* | 28.1 GB/s *(2,336 ns)* | **1.35× faster** | 20.6 GB/s *(3,175 ns)* | **1.84× faster** |
 
-- **Outperforms hand-tuned scalar C `xxhash.h`** on 128 B (**1.29×**), 240 B (**1.12×**), 64 KiB one-shot (**1.08×**, `41.3` vs `38.1 GB/s`), and 4 KiB-chunked streaming (**1.35×** vs C scalar / **1.84×** vs C NEON) — with zero `unsafe`, zero FFI, and full bounds safety.
-- **83% of C NEON SIMD** on 64 KiB one-shot (`41.3` vs `49.6 GB/s`) using pure scalar paired-stripe accumulation (`umaddl` sharing 7 of 8 secret words across consecutive stripes), while `std.simd` does not yet expose `u64x2`/`u64x4` widening ops.
-- **1.49× faster than `std.hash.xxh64`**, **4.6× faster than `std.hash.wyhash`**, **11.5× faster than `std.hash.blake3`**, and **36× faster than `std.hash.fnv1a`** at 64 KiB (and **2.6×–2.9× faster** at 16 B). Only hardware-accelerated `std.hash.crc32` is faster on large buffers (103.7 GB/s via ARMv8 `crc32` instructions).
+> C Scalar uses `-DXXH_VECTOR=XXH_SCALAR`. Official C's default arm64 NEON path reaches ~50 GB/s on large one-shot inputs via ARM64 `vmlal_u32` widening vector multiply-accumulate; Blood's `std.simd` does not yet expose `u64x2`/`u64x4` widening ops.
+
+### vs. Blood `std.hash`
+
+Speedup of `xxh3.hash64` (`0.69 ns` at 16 B · `46.5 GB/s` at 128 B · `41.3 GB/s` at 64 KiB) and `xxh3.Hasher64` (`38.0 GB/s` streaming) over each `std.hash` algorithm on the same Apple M5 Pro:
+
+| Baseline (`std.hash`) | 16 B | 128 B | 64 KiB | 64 KiB Streaming (4 KiB chunks) |
+|---|---:|---:|---:|---:|
+| `std.hash.xxh64` / `Xxh64` | **2.90× faster** *(2.00 ns)* | **2.30× faster** *(20.3 GB/s)* | **1.49× faster** *(27.8 GB/s)* | **1.43× faster** *(26.5 GB/s)* |
+| `std.hash.wyhash` | **2.61× faster** *(1.80 ns)* | **2.48× faster** *(18.8 GB/s)* | **4.66× faster** *(8.9 GB/s)* | — |
+| `std.hash.crc32c` | **4.00× faster** *(2.76 ns)* | **7.95× faster** *(5.9 GB/s)* | **5.53× faster** *(7.5 GB/s)* | — |
+| `std.hash.blake3` *(cryptographic)* | **74.2× faster** *(51.2 ns)* | **55.7× faster** *(0.84 GB/s)* | **11.4× faster** *(3.6 GB/s)* | **20.5× faster** *(1.85 GB/s)* |
+| `std.hash.fnv1a` | **6.77× faster** *(4.67 ns)* | **28.9× faster** *(1.6 GB/s)* | **36.2× faster** *(1.1 GB/s)* | — |
+
+> `xxh3` is the fastest general-purpose hash in Blood across every input size. Only hardware-accelerated 32-bit `std.hash.crc32` is faster on large buffers (`103.7 GB/s` via ARMv8 `crc32` instructions).
 
 ## Package Layout
 
