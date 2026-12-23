@@ -1,0 +1,1163 @@
+/// Exhaustive streaming tests for `Hasher64` and `Hasher128`.
+namespace xxh3
+
+/// Builds a deterministic pseudo-random byte buffer of length `len`.
+priv fn stream_test_buffer(len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    let state: u64 = 0x9E37_79B1_85EB_CA87
+    for i in 0..len {
+        state = state.wrapping_mul(0xBF58_476D_1CE4_E5B9).wrapping_add(i.wrapping_add(1))
+        out.push((state >> 56).to_u8())
+    }
+    out
+}
+
+/// Builds a deterministic non-default custom secret of length `len`.
+priv fn stream_test_secret(len: u64, salt: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    let base = salt.to_u64()
+    for i in 0..len {
+        let byte = (i.wrapping_mul(131).wrapping_add(base.wrapping_mul(17)).wrapping_add(5)) & 0xFF
+        out.push(byte.to_u8())
+    }
+    out
+}
+
+/// Feeds `data` into `h` in fixed chunks of `chunk` bytes.
+priv fn feed_stream_fixed64(mut h: Hasher64, data: [u8], chunk: u64) requires chunk > 0 {
+    let at: u64 = 0
+    let len = data.len()
+    while at < len {
+        let end = if len - at < chunk { len } else { at + chunk }
+        h.update(data[at..end])
+        at = end
+    }
+}
+
+/// Feeds `data` into `h` in fixed chunks of `chunk` bytes.
+priv fn feed_stream_fixed128(mut h: Hasher128, data: [u8], chunk: u64) requires chunk > 0 {
+    let at: u64 = 0
+    let len = data.len()
+    while at < len {
+        let end = if len - at < chunk { len } else { at + chunk }
+        h.update(data[at..end])
+        at = end
+    }
+}
+
+/// Feeds `data` into `h` using a cycling irregular chunk schedule with empty chunks interspersed.
+priv fn feed_stream_irregular64(mut h: Hasher64, data: [u8]) {
+    let sizes: [u64; 12] = [0, 1, 2, 5, 13, 37, 64, 65, 131, 256, 257, 0]
+    let at: u64 = 0
+    let step: u64 = 0
+    let len = data.len()
+    if len == 0 {
+        h.update([])
+        return
+    }
+    while at < len {
+        let want = sizes[step % sizes.len()]
+        let end = if len - at < want { len } else { at + want }
+        h.update(data[at..end])
+        at = end
+        step += 1
+    }
+    h.update([])
+}
+
+/// Feeds `data` into `h` using a cycling irregular chunk schedule with empty chunks interspersed.
+priv fn feed_stream_irregular128(mut h: Hasher128, data: [u8]) {
+    let sizes: [u64; 12] = [0, 1, 2, 5, 13, 37, 64, 65, 131, 256, 257, 0]
+    let at: u64 = 0
+    let step: u64 = 0
+    let len = data.len()
+    if len == 0 {
+        h.update([])
+        return
+    }
+    while at < len {
+        let want = sizes[step % sizes.len()]
+        let end = if len - at < want { len } else { at + want }
+        h.update(data[at..end])
+        at = end
+        step += 1
+    }
+    h.update([])
+}
+
+/// Generic helper exercising [[std.hash.Hasher]] trait dispatch.
+priv fn feed_through_trait<H: std.hash.Hasher>(mut h: H, first: [u8], second: [u8]) -> u64 {
+    std.hash.Hasher.update(mut h, first)
+    std.hash.Hasher.update(mut h, second)
+    std.hash.Hasher.finish(h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_budget_default(
+    short_data: [u8],
+    long_data: [u8],
+) -> (u64, u64, Digest128, Digest128) {
+    let h64 = Hasher64.new()
+    h64.update(short_data)
+    let s64 = h64.finish()
+    h64.reset()
+    h64.update(long_data[0..17])
+    h64.update(long_data[17..256])
+    h64.update(long_data[256..257])
+    h64.update(long_data[257..long_data.len()])
+    let l64 = h64.finish()
+
+    let h128 = Hasher128.new()
+    h128.update(short_data)
+    let s128 = h128.finish()
+    h128.reset()
+    h128.update(long_data[0..256])
+    h128.update(long_data[256..long_data.len()])
+    let l128 = h128.finish()
+    (s64, l64, s128, l128)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_budget_seeded(
+    short_data: [u8],
+    long_data: [u8],
+    seed: u64,
+) -> (u64, u64, Digest128, Digest128) {
+    let h64 = Hasher64.with_seed(seed)
+    h64.update(short_data)
+    let s64 = h64.finish()
+    h64.reset_with_seed(seed)
+    h64.update(long_data[0..63])
+    h64.update(long_data[63..long_data.len()])
+    let l64 = h64.finish()
+    h64.reset_with_seed(seed.wrapping_add(1))
+    h64.update(short_data)
+    let _ = h64.finish()
+    h64.reset_with_seed(0)
+    h64.update(short_data)
+    let _ = h64.finish()
+
+    let h128 = Hasher128.with_seed(seed)
+    h128.update(short_data)
+    let s128 = h128.finish()
+    h128.reset()
+    h128.update(long_data)
+    let l128 = h128.finish()
+    h128.reset_with_seed(seed)
+    h128.update(long_data)
+    let l128_again = h128.finish()
+    assert l128 == l128_again
+    (s64, l64, s128, l128)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_budget_inline_secret(
+    short_data: [u8],
+    long_data: [u8],
+    secret: [u8],
+) -> (u64, u64, Digest128, Digest128) fails { Error } {
+    let h64 = Hasher64.with_secret(secret)?
+    h64.update(short_data)
+    let s64 = h64.finish()
+    h64.reset()
+    h64.update(long_data[0..256])
+    h64.update(long_data[256..long_data.len()])
+    let l64 = h64.finish()
+    h64.reset_with_secret(secret)?
+    h64.update(long_data)
+    assert h64.finish() == l64
+
+    let h128 = Hasher128.with_secret(secret)?
+    h128.update(short_data)
+    let s128 = h128.finish()
+    h128.reset()
+    h128.update(long_data[0..19])
+    h128.update(long_data[19..long_data.len()])
+    let l128 = h128.finish()
+    h128.reset_with_secret(secret)?
+    h128.update(long_data)
+    assert h128.finish() == l128
+    (s64, l64, s128, l128)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_budget_secret_and_seed(
+    short_data: [u8],
+    long_data: [u8],
+    secret: [u8],
+    seed: u64,
+) -> (u64, u64, Digest128, Digest128) fails { Error } {
+    let h64 = Hasher64.with_secret_and_seed(secret, seed)?
+    h64.update(short_data)
+    let s64 = h64.finish()
+    h64.reset()
+    h64.update(long_data)
+    let l64 = h64.finish()
+    h64.reset_with_secret_and_seed(secret, seed)?
+    h64.update(long_data)
+    assert h64.finish() == l64
+
+    let h128 = Hasher128.with_secret_and_seed(secret, seed)?
+    h128.update(short_data)
+    let s128 = h128.finish()
+    h128.reset()
+    h128.update(long_data)
+    let l128 = h128.finish()
+    (s64, l64, s128, l128)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_budget_heap_secret_ops(
+    mut h64: Hasher64,
+    mut h128: Hasher128,
+    short_data: [u8],
+    long_data: [u8],
+) -> (u64, u64, Digest128, Digest128) {
+    h64.update(short_data)
+    let s64 = h64.finish()
+    h64.reset()
+    h64.update(long_data[0..100])
+    h64.update(long_data[100..256])
+    h64.update(long_data[256..260])
+    h64.update(long_data[260..long_data.len()])
+    let l64 = h64.finish()
+    h64.reset()
+
+    h128.update(short_data)
+    let s128 = h128.finish()
+    h128.reset()
+    h128.update(long_data[0..256])
+    h128.update(long_data[256..257])
+    h128.update(long_data[257..long_data.len()])
+    let l128 = h128.finish()
+    h128.reset()
+    (s64, l64, s128, l128)
+}
+
+test "default Hasher64 and Hasher128 match one-shot across boundary lengths and chunk schedules" {
+    let lengths: [u64; 41] = [
+        0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33,
+        63, 64, 65, 96, 127, 128, 129, 160, 239, 240, 241,
+        255, 256, 257, 319, 320, 321, 512, 575, 576, 577,
+        1023, 1024, 1025, 2048, 2243, 4096,
+    ]
+    let chunks: [u64; 14] = [1, 3, 7, 16, 63, 64, 65, 128, 240, 255, 256, 257, 512, 1024]
+    let full = stream_test_buffer(4096)
+    let h64 = Hasher64.new()
+    let h128 = Hasher128.new()
+
+    for len in lengths {
+        let slice = full.view_of()[0..len]
+        let expected64 = hash64(slice)
+        let expected128 = hash128(slice)
+
+        h64.reset()
+        h64.update(slice)
+        assert h64.total_bytes() == len
+        assert h64.finish() == expected64
+
+        h128.reset()
+        h128.update(slice)
+        assert h128.total_bytes() == len
+        assert h128.finish() == expected128
+
+        for chunk in chunks {
+            h64.reset()
+            feed_stream_fixed64(mut h64, slice, chunk)
+            assert h64.total_bytes() == len
+            assert h64.finish() == expected64
+
+            h128.reset()
+            feed_stream_fixed128(mut h128, slice, chunk)
+            assert h128.total_bytes() == len
+            assert h128.finish() == expected128
+        }
+
+        h64.reset()
+        feed_stream_irregular64(mut h64, slice)
+        assert h64.total_bytes() == len
+        assert h64.finish() == expected64
+
+        h128.reset()
+        feed_stream_irregular128(mut h128, slice)
+        assert h128.total_bytes() == len
+        assert h128.finish() == expected128
+    }
+}
+
+test "streaming catchup boundary matches one-shot for every remainder 1..=65 and 255..=256" {
+    let full = stream_test_buffer(1400)
+    let prefixes: [u64; 3] = [256, 1024, 600]
+    let tails: [u64; 2] = [255, 256]
+    let h64 = Hasher64.new()
+    let h128 = Hasher128.new()
+
+    for prefix in prefixes {
+        for rem in 1..=65u64 {
+            let total = prefix + rem
+            let slice = full.view_of()[0..total]
+
+            h64.reset()
+            h64.update(full.view_of()[0..prefix])
+            h64.update(full.view_of()[prefix..total])
+            assert h64.total_bytes() == total
+            assert h64.finish() == hash64(slice)
+
+            h128.reset()
+            h128.update(full.view_of()[0..prefix])
+            h128.update(full.view_of()[prefix..total])
+            assert h128.total_bytes() == total
+            assert h128.finish() == hash128(slice)
+        }
+
+        for rem in tails {
+            let total = prefix + rem
+            let slice = full.view_of()[0..total]
+
+            h64.reset()
+            h64.update(full.view_of()[0..prefix])
+            h64.update(full.view_of()[prefix..total])
+            assert h64.total_bytes() == total
+            assert h64.finish() == hash64(slice)
+
+            h128.reset()
+            h128.update(full.view_of()[0..prefix])
+            h128.update(full.view_of()[prefix..total])
+            assert h128.total_bytes() == total
+            assert h128.finish() == hash128(slice)
+        }
+    }
+
+    // Grow buf_len from 1..=65 one byte at a time after a 256-byte flush to verify
+    // the preserved tail stripe at buf[192..256] stays intact across fast-path appends.
+    h64.reset()
+    h128.reset()
+    h64.update(full.view_of()[0..256])
+    h128.update(full.view_of()[0..256])
+    for rem in 1..=65u64 {
+        let pos = 256 + rem
+        h64.update(full.view_of()[pos - 1..pos])
+        h128.update(full.view_of()[pos - 1..pos])
+        assert h64.total_bytes() == pos
+        assert h128.total_bytes() == pos
+        assert h64.finish() == hash64(full.view_of()[0..pos])
+        assert h128.finish() == hash128(full.view_of()[0..pos])
+    }
+}
+
+test "full-buffer update(256) overflow directly consumes bulk stripes on 257 and 10000" {
+    let full = stream_test_buffer(10_256)
+    let src = full.view_of()
+    let heap_sec = stream_test_secret(512, 91)
+    let second_lens: [u64; 2] = [257, 10_000]
+
+    let h64 = Hasher64.new()
+    let h128 = Hasher128.new()
+    let c64 = Hasher64.with_secret(heap_sec)?
+    let c128 = Hasher128.with_secret(heap_sec)?
+
+    for second_len in second_lens {
+        let total = 256 + second_len
+        let first = src[0..256]
+        let second = src[256..total]
+        let combined = src[0..total]
+
+        // After update(256), buf_len == 256 so load_size == 0 and second_len > 256
+        // triggers both the full-buffer flush and direct bulk stripe consumption in one call.
+        h64.reset()
+        h64.update(first)
+        h64.update(second)
+        assert h64.total_bytes() == total
+        assert h64.finish() == hash64(combined)
+
+        h128.reset()
+        h128.update(first)
+        h128.update(second)
+        assert h128.total_bytes() == total
+        assert h128.finish() == hash128(combined)
+
+        c64.reset()
+        c64.update(first)
+        c64.update(second)
+        assert c64.total_bytes() == total
+        assert c64.finish() == hash64_with_secret(combined, heap_sec)?
+
+        c128.reset()
+        c128.update(first)
+        c128.update(second)
+        assert c128.total_bytes() == total
+        assert c128.finish() == hash128_with_secret(combined, heap_sec)?
+    }
+}
+
+test "seeded Hasher64 and Hasher128 match one-shot across short, mid, and long inputs" {
+    let full = stream_test_buffer(2243)
+    let seeds: [u64; 4] = [0, 1, 0x9E37_79B1_85EB_CA87, std.u64.MAX]
+    let lengths: [u64; 15] = [0, 1, 3, 8, 16, 17, 128, 129, 240, 241, 256, 257, 320, 1024, 2243]
+    let chunks: [u64; 5] = [1, 17, 64, 256, 257]
+
+    for seed in seeds {
+        let h64 = Hasher64.with_seed(seed)
+        let h128 = Hasher128.with_seed(seed)
+
+        for len in lengths {
+            let slice = full.view_of()[0..len]
+            let expected64 = hash64_with_seed(slice, seed)
+            let expected128 = hash128_with_seed(slice, seed)
+
+            for chunk in chunks {
+                h64.reset()
+                feed_stream_fixed64(mut h64, slice, chunk)
+                assert h64.total_bytes() == len
+                assert h64.finish() == expected64
+
+                h128.reset()
+                feed_stream_fixed128(mut h128, slice, chunk)
+                assert h128.total_bytes() == len
+                assert h128.finish() == expected128
+            }
+
+            h64.reset()
+            feed_stream_irregular64(mut h64, slice)
+            assert h64.finish() == expected64
+
+            h128.reset()
+            feed_stream_irregular128(mut h128, slice)
+            assert h128.finish() == expected128
+        }
+    }
+}
+
+test "custom secret streaming matches one-shot for inline and heap secrets and rejects short secrets" {
+    let full = stream_test_buffer(2243)
+    let master_secret = stream_test_secret(512, 37)
+    let secret_lens: [u64; 7] = [136, 137, 147, 192, 193, 256, 512]
+    let lengths: [u64; 16] = [
+        0, 1, 16, 64, 128, 240, 241, 256, 257, 575, 576, 577, 1023, 1024, 1025, 2243,
+    ]
+    let chunks: [u64; 4] = [7, 63, 256, 257]
+
+    for sec_len in secret_lens {
+        let sec = master_secret.view_of()[0..sec_len]
+        let h64 = Hasher64.with_secret(sec)?
+        let h128 = Hasher128.with_secret(sec)?
+
+        for len in lengths {
+            let slice = full.view_of()[0..len]
+            let expected64 = hash64_with_secret(slice, sec)?
+            let expected128 = hash128_with_secret(slice, sec)?
+
+            for chunk in chunks {
+                h64.reset()
+                feed_stream_fixed64(mut h64, slice, chunk)
+                assert h64.total_bytes() == len
+                assert h64.finish() == expected64
+
+                h128.reset()
+                feed_stream_fixed128(mut h128, slice, chunk)
+                assert h128.total_bytes() == len
+                assert h128.finish() == expected128
+            }
+
+            h64.reset()
+            feed_stream_irregular64(mut h64, slice)
+            assert h64.finish() == expected64
+
+            h128.reset()
+            feed_stream_irregular128(mut h128, slice)
+            assert h128.finish() == expected128
+        }
+    }
+
+    let bad_lens: [u64; 3] = [0, 1, 135]
+    for bad_len in bad_lens {
+        let bad = master_secret.view_of()[0..bad_len]
+
+        let rejected64 = try {
+            let _ = Hasher64.with_secret(bad)?
+            false
+        } catch {
+            Error.SecretTooShort { len, min } => len == bad_len && min == SECRET_SIZE_MIN,
+        }
+        assert rejected64
+
+        let rejected128 = try {
+            let _ = Hasher128.with_secret(bad)?
+            false
+        } catch {
+            Error.SecretTooShort { len, min } => len == bad_len && min == SECRET_SIZE_MIN,
+        }
+        assert rejected128
+    }
+}
+
+test "multi-block 10000-byte streaming matches one-shot for inline and heap custom secrets" {
+    let full = stream_test_buffer(10_000)
+    let master_secret = stream_test_secret(512, 73)
+    let secret_lens: [u64; 4] = [136, 192, 256, 512]
+    let chunks: [u64; 3] = [333, 1024, 4096]
+    let slice = full.view_of()
+
+    for sec_len in secret_lens {
+        let sec = master_secret.view_of()[0..sec_len]
+        let expected64 = hash64_with_secret(slice, sec)?
+        let expected128 = hash128_with_secret(slice, sec)?
+
+        let h64 = Hasher64.with_secret(sec)?
+        h64.update(slice)
+        assert h64.total_bytes() == 10_000
+        assert h64.finish() == expected64
+
+        let h128 = Hasher128.with_secret(sec)?
+        h128.update(slice)
+        assert h128.total_bytes() == 10_000
+        assert h128.finish() == expected128
+
+        for chunk in chunks {
+            h64.reset()
+            feed_stream_fixed64(mut h64, slice, chunk)
+            assert h64.total_bytes() == 10_000
+            assert h64.finish() == expected64
+
+            h128.reset()
+            feed_stream_fixed128(mut h128, slice, chunk)
+            assert h128.total_bytes() == 10_000
+            assert h128.finish() == expected128
+        }
+    }
+}
+
+test "with_secret_and_seed streaming matches one-shot across the 240-byte threshold" {
+    let full = stream_test_buffer(2243)
+    let master_secret = stream_test_secret(256, 83)
+    let secret_lens: [u64; 3] = [136, 192, 256]
+    let seeds: [u64; 2] = [0, 0x9E37_79B1_85EB_CA87]
+    let stops: [u64; 8] = [0, 16, 128, 240, 241, 300, 1024, 2243]
+
+    for sec_len in secret_lens {
+        let sec = master_secret.view_of()[0..sec_len]
+        for seed in seeds {
+            let h64 = Hasher64.with_secret_and_seed(sec, seed)?
+            let h128 = Hasher128.with_secret_and_seed(sec, seed)?
+            let prev: u64 = 0
+
+            for stop in stops {
+                h64.update(full.view_of()[prev..stop])
+                h128.update(full.view_of()[prev..stop])
+                let prefix = full.view_of()[0..stop]
+
+                let got64 = h64.finish()
+                let got128 = h128.finish()
+                assert h64.total_bytes() == stop
+                assert h128.total_bytes() == stop
+                assert got64 == hash64_with_secret_and_seed(prefix, sec, seed)?
+                assert got128 == hash128_with_secret_and_seed(prefix, sec, seed)?
+
+                if stop <= MIDSIZE_MAX {
+                    assert got64 == hash64_with_seed(prefix, seed)
+                    assert got128 == hash128_with_seed(prefix, seed)
+                    if seed == 0 && stop == 16 {
+                        assert got64 != hash64_with_secret(prefix, sec)?
+                        assert got128 != hash128_with_secret(prefix, sec)?
+                    }
+                } else {
+                    assert got64 == hash64_with_secret(prefix, sec)?
+                    assert got128 == hash128_with_secret(prefix, sec)?
+                }
+                prev = stop
+            }
+
+            // Also verify fine-grained chunking across the full 2243-byte buffer.
+            h64.reset()
+            feed_stream_fixed64(mut h64, full, 13)
+            assert h64.finish() == hash64_with_secret_and_seed(full, sec, seed)?
+
+            h128.reset()
+            feed_stream_fixed128(mut h128, full, 256)
+            assert h128.finish() == hash128_with_secret_and_seed(full, sec, seed)?
+        }
+    }
+
+    let bad_lens: [u64; 3] = [0, 1, 135]
+    for bad_len in bad_lens {
+        let bad = master_secret.view_of()[0..bad_len]
+
+        let rejected64 = try {
+            let _ = Hasher64.with_secret_and_seed(bad, 7)?
+            false
+        } catch {
+            Error.SecretTooShort { len, min } => len == bad_len && min == SECRET_SIZE_MIN,
+        }
+        assert rejected64
+
+        let rejected128 = try {
+            let _ = Hasher128.with_secret_and_seed(bad, 7)?
+            false
+        } catch {
+            Error.SecretTooShort { len, min } => len == bad_len && min == SECRET_SIZE_MIN,
+        }
+        assert rejected128
+    }
+}
+
+test "non-destructive finish yields exact prefix digests after every chunk" {
+    let data = stream_test_buffer(1200)
+    let heap_sec = stream_test_secret(256, 11)
+    let seed: u64 = 0xDEAD_BEEF_1357_2468
+    let steps: [u64; 12] = [0, 1, 3, 5, 7, 13, 19, 29, 43, 64, 65, 17]
+
+    let d64 = Hasher64.new()
+    let d128 = Hasher128.new()
+    let s64 = Hasher64.with_seed(seed)
+    let s128 = Hasher128.with_seed(seed)
+    let c64 = Hasher64.with_secret(heap_sec)?
+    let c128 = Hasher128.with_secret(heap_sec)?
+
+    let pos: u64 = 0
+    let idx: u64 = 0
+    while pos < data.len() {
+        let want = steps[idx % steps.len()]
+        let end = if data.len() - pos < want { data.len() } else { pos + want }
+        let chunk = data.view_of()[pos..end]
+        d64.update(chunk)
+        d128.update(chunk)
+        s64.update(chunk)
+        s128.update(chunk)
+        c64.update(chunk)
+        c128.update(chunk)
+        pos = end
+        idx += 1
+
+        let prefix = data.view_of()[0..pos]
+        assert d64.total_bytes() == pos
+        assert d128.total_bytes() == pos
+        assert d64.finish() == hash64(prefix)
+        assert d64.finish() == hash64(prefix)
+        assert d128.finish() == hash128(prefix)
+        assert d128.finish() == hash128(prefix)
+        assert s64.finish() == hash64_with_seed(prefix, seed)
+        assert s128.finish() == hash128_with_seed(prefix, seed)
+        assert c64.finish() == hash64_with_secret(prefix, heap_sec)?
+        assert c128.finish() == hash128_with_secret(prefix, heap_sec)?
+    }
+}
+
+test "cloning live Hasher64 and Hasher128 forks streams independently across modes" {
+    let data = stream_test_buffer(1024)
+    let suffix_a = stream_test_buffer(313)
+    let suffix_b = stream_test_secret(419, 55)
+    let inline_sec = stream_test_secret(160, 19)
+    let heap_sec = stream_test_secret(256, 29)
+    let seed: u64 = 0xCAFE_BABE_1234_5678
+    let prefixes: [u64; 7] = [0, 10, 128, 240, 260, 320, 1024]
+
+    let combined_a = std.bytes.Bytes.with_capacity(1024 + 313)
+    let combined_b = std.bytes.Bytes.with_capacity(1024 + 419)
+    let combined_short = std.bytes.Bytes.with_capacity(240)
+    let short_suffix = suffix_a.view_of()[0..32]
+
+    for plen in prefixes {
+        let prefix = data.view_of()[0..plen]
+
+        combined_a.clear()
+        combined_a.push_bytes(prefix)
+        combined_a.push_bytes(suffix_a)
+
+        combined_b.clear()
+        combined_b.push_bytes(prefix)
+        combined_b.push_bytes(suffix_b)
+
+        // Default mode
+        let h64 = Hasher64.new()
+        h64.update(prefix)
+        let h64_fork = h64.clone()
+        h64.update(suffix_a)
+        h64_fork.update(suffix_b)
+        assert h64.total_bytes() == combined_a.len()
+        assert h64_fork.total_bytes() == combined_b.len()
+        assert h64.finish() == hash64(combined_a)
+        assert h64_fork.finish() == hash64(combined_b)
+
+        let h128 = Hasher128.new()
+        h128.update(prefix)
+        let h128_fork = h128.clone()
+        h128.update(suffix_a)
+        h128_fork.update(suffix_b)
+        assert h128.finish() == hash128(combined_a)
+        assert h128_fork.finish() == hash128(combined_b)
+
+        // Seeded mode
+        let s64 = Hasher64.with_seed(seed)
+        s64.update(prefix)
+        let s64_fork = s64.clone()
+        s64.update(suffix_a)
+        s64_fork.update(suffix_b)
+        assert s64.finish() == hash64_with_seed(combined_a, seed)
+        assert s64_fork.finish() == hash64_with_seed(combined_b, seed)
+
+        let s128 = Hasher128.with_seed(seed)
+        s128.update(prefix)
+        let s128_fork = s128.clone()
+        s128.update(suffix_a)
+        s128_fork.update(suffix_b)
+        assert s128.finish() == hash128_with_seed(combined_a, seed)
+        assert s128_fork.finish() == hash128_with_seed(combined_b, seed)
+
+        // Inline custom secret mode
+        let i64 = Hasher64.with_secret(inline_sec)?
+        i64.update(prefix)
+        let i64_fork = i64.clone()
+        i64.update(suffix_a)
+        i64_fork.update(suffix_b)
+        assert i64.finish() == hash64_with_secret(combined_a, inline_sec)?
+        assert i64_fork.finish() == hash64_with_secret(combined_b, inline_sec)?
+
+        let i128 = Hasher128.with_secret(inline_sec)?
+        i128.update(prefix)
+        let i128_fork = i128.clone()
+        i128.update(suffix_a)
+        i128_fork.update(suffix_b)
+        assert i128.finish() == hash128_with_secret(combined_a, inline_sec)?
+        assert i128_fork.finish() == hash128_with_secret(combined_b, inline_sec)?
+
+        // Heap custom secret mode
+        let b64 = Hasher64.with_secret(heap_sec)?
+        b64.update(prefix)
+        let b64_fork = b64.clone()
+        b64.update(suffix_a)
+        b64_fork.update(suffix_b)
+        assert b64.finish() == hash64_with_secret(combined_a, heap_sec)?
+        assert b64_fork.finish() == hash64_with_secret(combined_b, heap_sec)?
+
+        let b128 = Hasher128.with_secret(heap_sec)?
+        b128.update(prefix)
+        let b128_fork = b128.clone()
+        b128.update(suffix_a)
+        b128_fork.update(suffix_b)
+        assert b128.finish() == hash128_with_secret(combined_a, heap_sec)?
+        assert b128_fork.finish() == hash128_with_secret(combined_b, heap_sec)?
+
+        // Custom secret + seed mode (inline secret, seed 0 and non-zero; heap secret, non-zero)
+        let ssi64 = Hasher64.with_secret_and_seed(inline_sec, seed)?
+        ssi64.update(prefix)
+        let ssi64_fork = ssi64.clone()
+        ssi64.update(suffix_a)
+        ssi64_fork.update(suffix_b)
+        assert ssi64.finish() == hash64_with_secret_and_seed(combined_a, inline_sec, seed)?
+        assert ssi64_fork.finish() == hash64_with_secret_and_seed(combined_b, inline_sec, seed)?
+
+        let ssi128 = Hasher128.with_secret_and_seed(inline_sec, seed)?
+        ssi128.update(prefix)
+        let ssi128_fork = ssi128.clone()
+        ssi128.update(suffix_a)
+        ssi128_fork.update(suffix_b)
+        assert ssi128.finish() == hash128_with_secret_and_seed(combined_a, inline_sec, seed)?
+        assert ssi128_fork.finish() == hash128_with_secret_and_seed(combined_b, inline_sec, seed)?
+
+        let ssb64 = Hasher64.with_secret_and_seed(heap_sec, seed)?
+        ssb64.update(prefix)
+        let ssb64_fork = ssb64.clone()
+        ssb64.update(suffix_a)
+        ssb64_fork.update(suffix_b)
+        assert ssb64.finish() == hash64_with_secret_and_seed(combined_a, heap_sec, seed)?
+        assert ssb64_fork.finish() == hash64_with_secret_and_seed(combined_b, heap_sec, seed)?
+
+        let ssb128 = Hasher128.with_secret_and_seed(heap_sec, seed)?
+        ssb128.update(prefix)
+        let ssb128_fork = ssb128.clone()
+        ssb128.update(suffix_a)
+        ssb128_fork.update(suffix_b)
+        assert ssb128.finish() == hash128_with_secret_and_seed(combined_a, heap_sec, seed)?
+        assert ssb128_fork.finish() == hash128_with_secret_and_seed(combined_b, heap_sec, seed)?
+
+        // When prefix + short_suffix <= 240, verify one fork stays in seeded short/mid mode
+        // while the cloned fork crosses > 240 into custom-secret mode.
+        if plen + short_suffix.len() <= MIDSIZE_MAX {
+            combined_short.clear()
+            combined_short.push_bytes(prefix)
+            combined_short.push_bytes(short_suffix)
+
+            let split64 = Hasher64.with_secret_and_seed(heap_sec, seed)?
+            split64.update(prefix)
+            let split64_long = split64.clone()
+            split64.update(short_suffix)
+            split64_long.update(suffix_b)
+            assert split64.finish() == hash64_with_seed(combined_short, seed)
+            assert split64.finish() == hash64_with_secret_and_seed(combined_short, heap_sec, seed)?
+            assert split64_long.finish() == hash64_with_secret(combined_b, heap_sec)?
+            assert split64_long.finish() == hash64_with_secret_and_seed(combined_b, heap_sec, seed)?
+
+            let split128 = Hasher128.with_secret_and_seed(heap_sec, seed)?
+            split128.update(prefix)
+            let split128_long = split128.clone()
+            split128.update(short_suffix)
+            split128_long.update(suffix_b)
+            assert split128.finish() == hash128_with_seed(combined_short, seed)
+            assert split128.finish() == hash128_with_secret_and_seed(combined_short, heap_sec, seed)?
+            assert split128_long.finish() == hash128_with_secret(combined_b, heap_sec)?
+            assert split128_long.finish() == hash128_with_secret_and_seed(combined_b, heap_sec, seed)?
+        }
+    }
+}
+
+test "reset preserves configured mode across default, seeded, inline, heap, and secret+seed" {
+    let data = stream_test_buffer(1100)
+    let short = data.view_of()[0..48]
+    let inline_sec = stream_test_secret(160, 41)
+    let heap_sec = stream_test_secret(256, 61)
+
+    // Default unseeded
+    let h64 = Hasher64.new()
+    h64.update(data)
+    h64.reset()
+    assert h64.total_bytes() == 0
+    h64.update(short)
+    assert h64.finish() == hash64(short)
+
+    let h128 = Hasher128.new()
+    h128.update(data)
+    h128.reset()
+    assert h128.total_bytes() == 0
+    h128.update(short)
+    assert h128.finish() == hash128(short)
+
+    // Seeded: reset() keeps seed 42
+    let s64 = Hasher64.with_seed(42)
+    s64.update(data)
+    s64.reset()
+    assert s64.total_bytes() == 0
+    s64.update(short)
+    assert s64.finish() == hash64_with_seed(short, 42)
+    s64.reset()
+    s64.update(data)
+    assert s64.finish() == hash64_with_seed(data, 42)
+
+    let s128 = Hasher128.with_seed(42)
+    s128.update(data)
+    s128.reset()
+    s128.update(data)
+    assert s128.finish() == hash128_with_seed(data, 42)
+
+    // Inline secret: reset() keeps inline_sec
+    let i64 = Hasher64.with_secret(inline_sec)?
+    i64.update(data)
+    i64.reset()
+    i64.update(short)
+    assert i64.finish() == hash64_with_secret(short, inline_sec)?
+    i64.reset()
+    i64.update(data)
+    assert i64.finish() == hash64_with_secret(data, inline_sec)?
+
+    let i128 = Hasher128.with_secret(inline_sec)?
+    i128.update(data)
+    i128.reset()
+    i128.update(data)
+    assert i128.finish() == hash128_with_secret(data, inline_sec)?
+
+    // Heap secret: reset() keeps heap_sec
+    let b64 = Hasher64.with_secret(heap_sec)?
+    b64.update(data)
+    b64.reset()
+    b64.update(short)
+    assert b64.finish() == hash64_with_secret(short, heap_sec)?
+    b64.reset()
+    b64.update(data)
+    assert b64.finish() == hash64_with_secret(data, heap_sec)?
+
+    let b128 = Hasher128.with_secret(heap_sec)?
+    b128.update(data)
+    b128.reset()
+    b128.update(data)
+    assert b128.finish() == hash128_with_secret(data, heap_sec)?
+
+    // Secret + seed: reset() keeps both secret and seed
+    let ss64 = Hasher64.with_secret_and_seed(heap_sec, 42)?
+    ss64.update(data)
+    ss64.reset()
+    ss64.update(short)
+    assert ss64.finish() == hash64_with_secret_and_seed(short, heap_sec, 42)?
+    assert ss64.finish() == hash64_with_seed(short, 42)
+    ss64.reset()
+    ss64.update(data)
+    assert ss64.finish() == hash64_with_secret_and_seed(data, heap_sec, 42)?
+    assert ss64.finish() == hash64_with_secret(data, heap_sec)?
+
+    let ss128 = Hasher128.with_secret_and_seed(heap_sec, 42)?
+    ss128.update(data)
+    ss128.reset()
+    ss128.update(short)
+    assert ss128.finish() == hash128_with_seed(short, 42)
+    ss128.reset()
+    ss128.update(data)
+    assert ss128.finish() == hash128_with_secret(data, heap_sec)?
+}
+
+test "reset_with_* transitions modes cleanly and leaves state intact on short secret error" {
+    let data = stream_test_buffer(1100)
+    let short = data.view_of()[0..48]
+    let inline_sec = stream_test_secret(160, 41)
+    let heap_sec = stream_test_secret(256, 61)
+    let bad_sec = stream_test_secret(135, 9)
+
+    // Hasher64 transitions
+    let h64 = Hasher64.with_secret_and_seed(heap_sec, 42)?
+    h64.update(data)
+    let d64_custom = h64.finish()
+    assert d64_custom == hash64_with_secret_and_seed(data, heap_sec, 42)?
+
+    // Transitioning from secret+seed(42) to reset_with_seed(42) must derive seed secret, not reuse heap_sec.
+    h64.reset_with_seed(42)
+    h64.update(data)
+    let d64_seed42 = h64.finish()
+    assert d64_seed42 == hash64_with_seed(data, 42)
+    assert d64_seed42 != d64_custom
+
+    // Same-seed fast path
+    h64.reset_with_seed(42)
+    h64.update(data)
+    assert h64.finish() == d64_seed42
+
+    // Different seed
+    h64.reset_with_seed(99)
+    h64.update(data)
+    assert h64.finish() == hash64_with_seed(data, 99)
+
+    // reset_with_seed(0) returns to default unseeded
+    h64.reset_with_seed(0)
+    h64.update(data)
+    assert h64.finish() == hash64(data)
+
+    // reset_with_secret (inline & heap)
+    h64.reset_with_secret(inline_sec)?
+    h64.update(data)
+    assert h64.finish() == hash64_with_secret(data, inline_sec)?
+
+    h64.reset_with_secret(heap_sec)?
+    h64.update(short)
+    assert h64.finish() == hash64_with_secret(short, heap_sec)?
+
+    // reset_with_secret_and_seed (seed 0 across <= 240 and > 240, plus non-zero)
+    h64.reset_with_secret_and_seed(inline_sec, 0)?
+    h64.update(short)
+    assert h64.finish() == hash64(short)
+    assert h64.finish() == hash64_with_secret_and_seed(short, inline_sec, 0)?
+    assert h64.finish() != hash64_with_secret(short, inline_sec)?
+    h64.update(data.view_of()[48..data.len()])
+    assert h64.finish() == hash64_with_secret_and_seed(data, inline_sec, 0)?
+    assert h64.finish() == hash64_with_secret(data, inline_sec)?
+    assert h64.finish() != hash64(data)
+
+    h64.reset_with_secret_and_seed(heap_sec, 0)?
+    h64.update(data)
+    assert h64.finish() == hash64_with_secret_and_seed(data, heap_sec, 0)?
+    assert h64.finish() == hash64_with_secret(data, heap_sec)?
+
+    h64.reset_with_secret_and_seed(heap_sec, 77)?
+    h64.update(data.view_of()[0..300])
+    let saved64_bytes = h64.total_bytes()
+    let saved64_digest = h64.finish()
+
+    // Failed reset_with_secret & reset_with_secret_and_seed must preserve live state
+    let fail64_a = try {
+        h64.reset_with_secret(bad_sec)?
+        false
+    } catch {
+        Error.SecretTooShort { len, min } => len == 135 && min == SECRET_SIZE_MIN,
+    }
+    assert fail64_a
+    assert h64.total_bytes() == saved64_bytes
+    assert h64.finish() == saved64_digest
+
+    let fail64_b = try {
+        h64.reset_with_secret_and_seed(bad_sec, 5)?
+        false
+    } catch {
+        Error.SecretTooShort { len, min } => len == 135 && min == SECRET_SIZE_MIN,
+    }
+    assert fail64_b
+    assert h64.total_bytes() == saved64_bytes
+    assert h64.finish() == saved64_digest
+
+    // Continuing after failed resets still matches the full stream.
+    h64.update(data.view_of()[300..data.len()])
+    assert h64.total_bytes() == data.len()
+    assert h64.finish() == hash64_with_secret_and_seed(data, heap_sec, 77)?
+
+    // Hasher128 transitions
+    let h128 = Hasher128.with_secret_and_seed(heap_sec, 42)?
+    h128.update(data)
+    let d128_custom = h128.finish()
+    assert d128_custom == hash128_with_secret_and_seed(data, heap_sec, 42)?
+
+    h128.reset_with_seed(42)
+    h128.update(data)
+    let d128_seed42 = h128.finish()
+    assert d128_seed42 == hash128_with_seed(data, 42)
+    assert d128_seed42 != d128_custom
+
+    h128.reset_with_seed(42)
+    h128.update(data)
+    assert h128.finish() == d128_seed42
+
+    h128.reset_with_seed(99)
+    h128.update(data)
+    assert h128.finish() == hash128_with_seed(data, 99)
+
+    h128.reset_with_seed(0)
+    h128.update(data)
+    assert h128.finish() == hash128(data)
+
+    h128.reset_with_secret(inline_sec)?
+    h128.update(data)
+    assert h128.finish() == hash128_with_secret(data, inline_sec)?
+
+    h128.reset_with_secret(heap_sec)?
+    h128.update(short)
+    assert h128.finish() == hash128_with_secret(short, heap_sec)?
+
+    // reset_with_secret_and_seed (seed 0 across <= 240 and > 240, inline and heap)
+    h128.reset_with_secret_and_seed(inline_sec, 0)?
+    h128.update(short)
+    assert h128.finish() == hash128(short)
+    assert h128.finish() == hash128_with_secret_and_seed(short, inline_sec, 0)?
+    assert h128.finish() != hash128_with_secret(short, inline_sec)?
+    h128.update(data.view_of()[48..data.len()])
+    assert h128.finish() == hash128_with_secret_and_seed(data, inline_sec, 0)?
+    assert h128.finish() == hash128_with_secret(data, inline_sec)?
+    assert h128.finish() != hash128(data)
+
+    h128.reset_with_secret_and_seed(heap_sec, 0)?
+    h128.update(data)
+    assert h128.finish() == hash128_with_secret_and_seed(data, heap_sec, 0)?
+    assert h128.finish() == hash128_with_secret(data, heap_sec)?
+
+    h128.reset_with_secret_and_seed(heap_sec, 77)?
+    h128.update(data.view_of()[0..300])
+    let saved128_bytes = h128.total_bytes()
+    let saved128_digest = h128.finish()
+
+    let fail128_a = try {
+        h128.reset_with_secret(bad_sec)?
+        false
+    } catch {
+        Error.SecretTooShort { len, min } => len == 135 && min == SECRET_SIZE_MIN,
+    }
+    assert fail128_a
+    assert h128.total_bytes() == saved128_bytes
+    assert h128.finish() == saved128_digest
+
+    let fail128_b = try {
+        h128.reset_with_secret_and_seed(bad_sec, 5)?
+        false
+    } catch {
+        Error.SecretTooShort { len, min } => len == 135 && min == SECRET_SIZE_MIN,
+    }
+    assert fail128_b
+    assert h128.total_bytes() == saved128_bytes
+    assert h128.finish() == saved128_digest
+
+    h128.update(data.view_of()[300..data.len()])
+    assert h128.finish() == hash128_with_secret_and_seed(data, heap_sec, 77)?
+}
+
+test "Hasher64 and Hasher128 satisfy std.Default and std.hash.Hasher polymorphism" {
+    let data = stream_test_buffer(1024)
+    let short = data.view_of()[0..37]
+
+    let h64: Hasher64 = std.Default.default()
+    assert h64.finish() == hash64([])
+    h64.update(short)
+    assert h64.finish() == hash64(short)
+    h64.reset()
+    h64.update(data)
+    assert h64.finish() == hash64(data)
+
+    let h128: Hasher128 = std.Default.default()
+    assert h128.finish() == hash128([])
+    h128.update(short)
+    assert h128.finish() == hash128(short)
+    h128.reset()
+    h128.update(data)
+    assert h128.finish() == hash128(data)
+
+    let poly_default = Hasher64.new()
+    let got_default = feed_through_trait(
+        mut poly_default,
+        data.view_of()[0..257],
+        data.view_of()[257..data.len()],
+    )
+    assert got_default == hash64(data)
+
+    let poly_seeded = Hasher64.with_seed(12_345)
+    let got_seeded = feed_through_trait(
+        mut poly_seeded,
+        data.view_of()[0..63],
+        data.view_of()[63..data.len()],
+    )
+    assert got_seeded == hash64_with_seed(data, 12_345)
+}
+
+test "streaming performs zero heap allocations for inline secrets and live heap-secret ops" {
+    let long_data = stream_test_buffer(2048)
+    let short_data = long_data.view_of()[0..128]
+    let sec136 = stream_test_secret(136, 3)
+    let sec192 = stream_test_secret(192, 5)
+    let sec256 = stream_test_secret(256, 7)
+    let seed: u64 = 0x55AA_33CC_7788_1122
+
+    let (d_s64, d_l64, d_s128, d_l128) = stream_budget_default(short_data, long_data)
+    assert d_s64 == hash64(short_data)
+    assert d_l64 == hash64(long_data)
+    assert d_s128 == hash128(short_data)
+    assert d_l128 == hash128(long_data)
+
+    let (s_s64, s_l64, s_s128, s_l128) = stream_budget_seeded(short_data, long_data, seed)
+    assert s_s64 == hash64_with_seed(short_data, seed)
+    assert s_l64 == hash64_with_seed(long_data, seed)
+    assert s_s128 == hash128_with_seed(short_data, seed)
+    assert s_l128 == hash128_with_seed(long_data, seed)
+
+    let (i136_s64, i136_l64, i136_s128, i136_l128) = stream_budget_inline_secret(
+        short_data,
+        long_data,
+        sec136,
+    )?
+    assert i136_s64 == hash64_with_secret(short_data, sec136)?
+    assert i136_l64 == hash64_with_secret(long_data, sec136)?
+    assert i136_s128 == hash128_with_secret(short_data, sec136)?
+    assert i136_l128 == hash128_with_secret(long_data, sec136)?
+
+    let (i192_s64, i192_l64, i192_s128, i192_l128) = stream_budget_inline_secret(
+        short_data,
+        long_data,
+        sec192,
+    )?
+    assert i192_s64 == hash64_with_secret(short_data, sec192)?
+    assert i192_l64 == hash64_with_secret(long_data, sec192)?
+    assert i192_s128 == hash128_with_secret(short_data, sec192)?
+    assert i192_l128 == hash128_with_secret(long_data, sec192)?
+
+    let (ss_s64, ss_l64, ss_s128, ss_l128) = stream_budget_secret_and_seed(
+        short_data,
+        long_data,
+        sec192,
+        seed,
+    )?
+    assert ss_s64 == hash64_with_secret_and_seed(short_data, sec192, seed)?
+    assert ss_l64 == hash64_with_secret_and_seed(long_data, sec192, seed)?
+    assert ss_s128 == hash128_with_secret_and_seed(short_data, sec192, seed)?
+    assert ss_l128 == hash128_with_secret_and_seed(long_data, sec192, seed)?
+
+    let heap64 = Hasher64.with_secret(sec256)?
+    let heap128 = Hasher128.with_secret(sec256)?
+    let (h_s64, h_l64, h_s128, h_l128) = stream_budget_heap_secret_ops(
+        mut heap64,
+        mut heap128,
+        short_data,
+        long_data,
+    )
+    assert h_s64 == hash64_with_secret(short_data, sec256)?
+    assert h_l64 == hash64_with_secret(long_data, sec256)?
+    assert h_s128 == hash128_with_secret(short_data, sec256)?
+    assert h_l128 == hash128_with_secret(long_data, sec256)?
+}

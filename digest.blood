@@ -1,0 +1,141 @@
+/// 128-bit XXH3 digest (`XXH128_hash_t`), canonical big-endian and little-endian byte
+/// codecs, hex formatting/parsing, and standard trait implementations.
+namespace xxh3
+
+/// A 128-bit XXH3 digest split into its most-significant (`high`) and least-significant
+/// (`low`) 64-bit halves (`high * 2^64 + low`).
+///
+/// Ordering compares `high` first and then `low`, matching `XXH128_cmp`. `Show` formats
+/// the digest as 32 lowercase hexadecimal digits in canonical big-endian order.
+@derive(Copy, Eq, Ord, Hash, Default)
+pub struct Digest128 {
+    pub high: u64 = 0,
+    pub low: u64 = 0,
+}
+
+/// Byte width of a serialized [[Digest128]].
+pub const Digest128.BYTES: u64 = 16
+
+/// Hexadecimal string length of a formatted [[Digest128]].
+pub const Digest128.HEX_LEN: u64 = 32
+
+impl std.Show for Digest128 {
+    fn show(d: Digest128, mut s: str) {
+        let bytes = d.to_be_bytes()
+        std.enc.push_hex(mut s, bytes, Digest128.BYTES)
+    }
+}
+
+/// Constructs a [[Digest128]] from its `high` and `low` 64-bit halves.
+@inline
+pub fn Digest128.from_halves(high: u64, low: u64) -> Digest128 {
+    Digest128 { high, low }
+}
+
+/// Constructs a [[Digest128]] from a [[std.u64.Wide]] (`hi * 2^64 + lo`).
+@inline
+pub fn Digest128.from_wide(wide: std.u64.Wide) -> Digest128 {
+    Digest128 { high: wide.hi, low: wide.lo }
+}
+
+/// Converts `d` into a [[std.u64.Wide]] (`hi = d.high`, `lo = d.low`).
+@inline
+pub fn Digest128.to_wide(d: Digest128) -> std.u64.Wide {
+    std.u64.Wide { hi: d.high, lo: d.low }
+}
+
+/// Encodes `d` in canonical XXH128 big-endian byte order (`high` then `low`).
+@inline
+pub fn Digest128.to_be_bytes(d: Digest128) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    std.bytes.store_u64_be_slice(mut out, 0, d.high)
+    std.bytes.store_u64_be_slice(mut out, 8, d.low)
+    out
+}
+
+/// Decodes a [[Digest128]] from canonical XXH128 big-endian bytes (`high` then `low`).
+@inline
+pub fn Digest128.from_be_bytes(bytes: [u8; 16]) -> Digest128 {
+    Digest128 {
+        high: std.bytes.load_u64_be(bytes, 0),
+        low: std.bytes.load_u64_be(bytes, 8),
+    }
+}
+
+/// Encodes `d` in little-endian byte order (`low` then `high`).
+@inline
+pub fn Digest128.to_le_bytes(d: Digest128) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut out, 0, d.low)
+    std.bytes.store_u64_le_slice(mut out, 8, d.high)
+    out
+}
+
+/// Decodes a [[Digest128]] from little-endian bytes (`low` then `high`).
+@inline
+pub fn Digest128.from_le_bytes(bytes: [u8; 16]) -> Digest128 {
+    Digest128 {
+        high: std.bytes.load_u64_le(bytes, 8),
+        low: std.bytes.load_u64_le(bytes, 0),
+    }
+}
+
+/// Decodes a [[Digest128]] from an exact 16-byte big-endian slice.
+@inline
+pub fn Digest128.from_be_slice(bytes: [u8]) -> Digest128 fails { std.Malformed } {
+    if bytes.len() != Digest128.BYTES {
+        fail std.Malformed { at: bytes.len() }
+    }
+    Digest128 {
+        high: std.bytes.load_u64_be(bytes, 0),
+        low: std.bytes.load_u64_be(bytes, 8),
+    }
+}
+
+/// Decodes a [[Digest128]] from an exact 16-byte little-endian slice.
+@inline
+pub fn Digest128.from_le_slice(bytes: [u8]) -> Digest128 fails { std.Malformed } {
+    if bytes.len() != Digest128.BYTES {
+        fail std.Malformed { at: bytes.len() }
+    }
+    Digest128 {
+        high: std.bytes.load_u64_le(bytes, 8),
+        low: std.bytes.load_u64_le(bytes, 0),
+    }
+}
+
+/// Writes `d` in canonical XXH128 big-endian byte order into the first 16 bytes of `out`.
+@inline
+pub fn Digest128.write_be_into(d: Digest128, mut out: [u8]) requires out.len() >= Digest128.BYTES {
+    std.bytes.store_u64_be_slice(mut out, 0, d.high)
+    std.bytes.store_u64_be_slice(mut out, 8, d.low)
+}
+
+/// Writes `d` in little-endian byte order into the first 16 bytes of `out`.
+@inline
+pub fn Digest128.write_le_into(d: Digest128, mut out: [u8]) requires out.len() >= Digest128.BYTES {
+    std.bytes.store_u64_le_slice(mut out, 0, d.low)
+    std.bytes.store_u64_le_slice(mut out, 8, d.high)
+}
+
+/// Formats `d` as 32 lowercase hexadecimal digits in canonical big-endian order.
+@inline
+pub fn Digest128.to_hex(d: Digest128) -> str {
+    std.enc.hex_str(d.to_be_bytes())
+}
+
+/// Formats `d` as 32 hexadecimal digits in canonical big-endian order using `case`.
+@inline
+pub fn Digest128.to_hex_in(d: Digest128, case: std.enc.Case) -> str {
+    std.enc.hex_str_in(d.to_be_bytes(), case)
+}
+
+/// Parses a 32-digit canonical big-endian hexadecimal string into a [[Digest128]].
+pub fn Digest128.from_hex(s: str) -> Digest128 fails { std.Malformed } {
+    if s.len() != Digest128.HEX_LEN {
+        fail std.Malformed { at: s.len() }
+    }
+    let buf: [u8; 16] = [0; 16]
+    let _ = std.enc.hex_decode(s, mut buf)?
+    Digest128.from_be_bytes(buf)
+}

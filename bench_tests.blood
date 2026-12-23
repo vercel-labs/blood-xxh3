@@ -1,0 +1,193 @@
+/// Throughput benchmarks for one-shot (`hash64`, `hash128`) and streaming
+/// (`Hasher64`, `Hasher128`) XXH3 hashing (`blood bench`).
+namespace xxh3
+
+/// Builds a deterministic input buffer of `len` bytes outside benchmark timing loops.
+priv fn bench_input(len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    let state: u64 = 0x9E37_79B1_85EB_CA87
+    for i in 0..len {
+        state = state.wrapping_mul(0xBF58_476D_1CE4_E5B9).wrapping_add(i.wrapping_add(1))
+        out.push((state >> 56).to_u8())
+    }
+    out
+}
+
+/// Benchmarks one-shot [[hash64]] on a 16-byte input.
+pub fn bench_hash64_16b(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_input(16)
+    let view = data.view_of()
+    let len = view.len()
+    b.set_bytes_per_iter(len)
+    let acc: u64 = 0
+    while b.step() {
+        let n = len.black_box()
+        acc = acc.wrapping_add(hash64(view[0..n]).black_box())
+    }
+    acc
+}
+
+/// Benchmarks one-shot [[hash64]] on a 128-byte input.
+pub fn bench_hash64_128b(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_input(128)
+    let view = data.view_of()
+    let len = view.len()
+    b.set_bytes_per_iter(len)
+    let acc: u64 = 0
+    while b.step() {
+        let n = len.black_box()
+        acc = acc.wrapping_add(hash64(view[0..n]).black_box())
+    }
+    acc
+}
+
+/// Benchmarks one-shot [[hash64]] on a 240-byte input (midsize ceiling).
+pub fn bench_hash64_240b(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_input(240)
+    let view = data.view_of()
+    let len = view.len()
+    b.set_bytes_per_iter(len)
+    let acc: u64 = 0
+    while b.step() {
+        let n = len.black_box()
+        acc = acc.wrapping_add(hash64(view[0..n]).black_box())
+    }
+    acc
+}
+
+/// Benchmarks one-shot [[hash64]] on a 4 KiB input.
+pub fn bench_hash64_4kb(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_input(4096)
+    let view = data.view_of()
+    let len = view.len()
+    b.set_bytes_per_iter(len)
+    let acc: u64 = 0
+    while b.step() {
+        let n = len.black_box()
+        acc = acc.wrapping_add(hash64(view[0..n]).black_box())
+    }
+    acc
+}
+
+/// Benchmarks one-shot [[hash64]] on a 64 KiB input.
+pub fn bench_hash64_64kb(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_input(65_536)
+    let view = data.view_of()
+    let len = view.len()
+    b.set_bytes_per_iter(len)
+    let acc: u64 = 0
+    while b.step() {
+        let n = len.black_box()
+        acc = acc.wrapping_add(hash64(view[0..n]).black_box())
+    }
+    acc
+}
+
+/// Benchmarks one-shot [[hash128]] on a 16-byte input.
+pub fn bench_hash128_16b(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_input(16)
+    let view = data.view_of()
+    let len = view.len()
+    b.set_bytes_per_iter(len)
+    let acc: u64 = 0
+    while b.step() {
+        let n = len.black_box()
+        let digest = hash128(view[0..n])
+        acc = acc.wrapping_add((digest.low ^ digest.high).black_box())
+    }
+    acc
+}
+
+/// Benchmarks one-shot [[hash128]] on a 128-byte input.
+pub fn bench_hash128_128b(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_input(128)
+    let view = data.view_of()
+    let len = view.len()
+    b.set_bytes_per_iter(len)
+    let acc: u64 = 0
+    while b.step() {
+        let n = len.black_box()
+        let digest = hash128(view[0..n])
+        acc = acc.wrapping_add((digest.low ^ digest.high).black_box())
+    }
+    acc
+}
+
+/// Benchmarks one-shot [[hash128]] on a 4 KiB input.
+pub fn bench_hash128_4kb(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_input(4096)
+    let view = data.view_of()
+    let len = view.len()
+    b.set_bytes_per_iter(len)
+    let acc: u64 = 0
+    while b.step() {
+        let n = len.black_box()
+        let digest = hash128(view[0..n])
+        acc = acc.wrapping_add((digest.low ^ digest.high).black_box())
+    }
+    acc
+}
+
+/// Benchmarks one-shot [[hash128]] on a 64 KiB input.
+pub fn bench_hash128_64kb(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_input(65_536)
+    let view = data.view_of()
+    let len = view.len()
+    b.set_bytes_per_iter(len)
+    let acc: u64 = 0
+    while b.step() {
+        let n = len.black_box()
+        let digest = hash128(view[0..n])
+        acc = acc.wrapping_add((digest.low ^ digest.high).black_box())
+    }
+    acc
+}
+
+/// Benchmarks streaming [[Hasher64]] over 64 KiB fed in 4 KiB chunks, reusing one hasher via
+/// [[Hasher64.reset]].
+pub fn bench_hasher64_64kb(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_input(65_536)
+    let view = data.view_of()
+    let len = view.len()
+    let chunk: u64 = 4096
+    let hasher = Hasher64.new()
+    b.set_bytes_per_iter(len)
+    let acc: u64 = 0
+    while b.step() {
+        hasher.reset()
+        let n = len.black_box()
+        let at: u64 = 0
+        while at < n {
+            let end = if n - at < chunk { n } else { at + chunk }
+            hasher.update(view[at..end])
+            at = end
+        }
+        acc = acc.wrapping_add(hasher.finish().black_box())
+    }
+    acc
+}
+
+/// Benchmarks streaming [[Hasher128]] over 64 KiB fed in 4 KiB chunks, reusing one hasher via
+/// [[Hasher128.reset]].
+pub fn bench_hasher128_64kb(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_input(65_536)
+    let view = data.view_of()
+    let len = view.len()
+    let chunk: u64 = 4096
+    let hasher = Hasher128.new()
+    b.set_bytes_per_iter(len)
+    let acc: u64 = 0
+    while b.step() {
+        hasher.reset()
+        let n = len.black_box()
+        let at: u64 = 0
+        while at < n {
+            let end = if n - at < chunk { n } else { at + chunk }
+            hasher.update(view[at..end])
+            at = end
+        }
+        let digest = hasher.finish()
+        acc = acc.wrapping_add((digest.low ^ digest.high).black_box())
+    }
+    acc
+}

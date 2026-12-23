@@ -1,0 +1,829 @@
+/// Shared XXH3 primes, avalanche/mixing primitives, 8-lane stripe accumulation,
+/// accumulator scrambling, long-input block loops, and seed-based secret derivation.
+namespace xxh3
+
+priv const PRIME32_1: u64 = 0x9E37_79B1
+priv const PRIME32_2: u64 = 0x85EB_CA77
+priv const PRIME32_3: u64 = 0xC2B2_AE3D
+
+priv const PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87
+priv const PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F
+priv const PRIME64_3: u64 = 0x1656_67B1_9E37_79F9
+priv const PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63
+priv const PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5
+
+priv const PRIME_MX1: u64 = 0x1656_6791_9E37_79F9
+priv const PRIME_MX2: u64 = 0x9FB2_1C65_1E98_DF25
+
+priv const MIDSIZE_MAX: u64 = 240
+priv const MIDSIZE_STARTOFFSET: u64 = 3
+priv const MIDSIZE_LASTOFFSET: u64 = 17
+
+priv const STRIPE_LEN: u64 = 64
+priv const SECRET_CONSUME_RATE: u64 = 8
+priv const SECRET_LASTACC_START: u64 = 7
+priv const SECRET_MERGEACCS_START: u64 = 11
+
+priv const INTERNAL_BUFFER_SIZE: u64 = 256
+priv const INTERNAL_BUFFER_STRIPES: u64 = 4
+
+/// Returns the initial 8-lane XXH3 accumulator vector (`XXH3_INIT_ACC`).
+@inline(always)
+priv fn init_acc() -> [u64; 8] {
+    [
+        PRIME32_3,
+        PRIME64_1,
+        PRIME64_2,
+        PRIME64_3,
+        PRIME64_4,
+        PRIME32_2,
+        PRIME64_5,
+        PRIME32_1,
+    ]
+}
+
+/// Computes `lo(lhs * rhs) ^ hi(lhs * rhs)` from the exact 128-bit product.
+@inline(always)
+priv fn mul128_fold64(lhs: u64, rhs: u64) -> u64 {
+    let w = lhs.mul_wide(rhs)
+    w.lo ^ w.hi
+}
+
+/// XXH3 final avalanche (`XXH3_avalanche`).
+@inline(always)
+@overflow(wrap)
+priv fn avalanche(x: u64) -> u64 {
+    let h = x ^ (x >> 37)
+    h *= PRIME_MX1
+    h ^ (h >> 32)
+}
+
+/// Classic XXH64 avalanche (`XXH64_avalanche`), used by XXH3 for 0..=3 byte inputs.
+@inline(always)
+@overflow(wrap)
+priv fn avalanche_xxh64(x: u64) -> u64 {
+    let h = x ^ (x >> 33)
+    h *= PRIME64_2
+    h ^= h >> 29
+    h *= PRIME64_3
+    h ^ (h >> 32)
+}
+
+/// Pellegrini's rrmxmx mixer (`XXH3_rrmxmx`), used by XXH3-64 for 4..=8 byte inputs.
+@inline(always)
+@overflow(wrap)
+priv fn rrmxmx(x: u64, len: u64) -> u64 {
+    let h = x ^ x.rotate_left(49) ^ x.rotate_left(24)
+    h *= PRIME_MX2
+    h ^= (h >> 35) + len
+    h *= PRIME_MX2
+    h ^ (h >> 28)
+}
+
+/// Mixes 16 input bytes at `data[data_off..data_off + 16]` with 16 secret bytes at
+/// `secret[sec_off..sec_off + 16]` and `seed` (`XXH3_mix16B`).
+@inline(always)
+@overflow(wrap)
+priv fn mix16(data: [u8], data_off: u64, secret: [u8], sec_off: u64, seed: u64) -> u64 {
+    let in_lo = std.bytes.load_u64_le(data, data_off)
+    let in_hi = std.bytes.load_u64_le(data, data_off + 8)
+    let sec_lo = std.bytes.load_u64_le(secret, sec_off)
+    let sec_hi = std.bytes.load_u64_le(secret, sec_off + 8)
+    mul128_fold64(in_lo ^ (sec_lo + seed), in_hi ^ (sec_hi - seed))
+}
+
+/// Unseeded (`seed == 0`) variant of [[mix16]], saving two ALU operations per 16-byte lane.
+@inline(always)
+@overflow(wrap)
+priv fn mix16_unseeded(data: [u8], data_off: u64, secret: [u8], sec_off: u64) -> u64 {
+    let in_lo = std.bytes.load_u64_le(data, data_off)
+    let in_hi = std.bytes.load_u64_le(data, data_off + 8)
+    let sec_lo = std.bytes.load_u64_le(secret, sec_off)
+    let sec_hi = std.bytes.load_u64_le(secret, sec_off + 8)
+    mul128_fold64(in_lo ^ sec_lo, in_hi ^ sec_hi)
+}
+
+/// Derives a 192-byte custom secret from `DEFAULT_SECRET` and `seed`
+/// (`XXH3_initCustomSecret`).
+@overflow(wrap)
+priv fn derive_secret(seed: u64) -> [u8; 192] {
+    let out: [u8; 192] = [0; 192]
+    for i in 0..12u64 {
+        let off = i * 16
+        let lo = std.bytes.load_u64_le(DEFAULT_SECRET, off) + seed
+        let hi = std.bytes.load_u64_le(DEFAULT_SECRET, off + 8) - seed
+        std.bytes.store_u64_le_slice(mut out, off, lo)
+        std.bytes.store_u64_le_slice(mut out, off + 8, hi)
+    }
+    out
+}
+
+/// Accumulates `stripe_count` stripes into scalar accumulator lanes with explicit loop
+/// bounds so Blood's BIR prover eliminates all per-stripe bounds checks.
+///
+/// Processes pairs of stripes when `rem >= 2` so consecutive stripes share 7 of 8 secret
+/// words in registers, then handles an optional trailing odd stripe.
+@inline(always)
+@overflow(wrap)
+priv fn accumulate_stripes_lanes(
+    mut a0: u64,
+    mut a1: u64,
+    mut a2: u64,
+    mut a3: u64,
+    mut a4: u64,
+    mut a5: u64,
+    mut a6: u64,
+    mut a7: u64,
+    data: [u8],
+    data_off: u64,
+    secret: [u8],
+    sec_off: u64,
+    stripe_count: u64,
+) {
+    if stripe_count == 0 || data.len() < STRIPE_LEN || secret.len() < STRIPE_LEN {
+        return
+    }
+    let d_at = data_off
+    let s_at = sec_off
+    let rem = stripe_count
+
+    if rem >= 2 && data.len() >= 128 && secret.len() >= 72 {
+        let d_max2 = data.len() - 128
+        let s_max2 = secret.len() - 72
+        while rem >= 2 && d_at <= d_max2 && s_at <= s_max2 {
+            rem -= 2
+            let s0 = std.bytes.load_u64_le(secret, s_at)
+            let s1 = std.bytes.load_u64_le(secret, s_at + 8)
+            let s2 = std.bytes.load_u64_le(secret, s_at + 16)
+            let s3 = std.bytes.load_u64_le(secret, s_at + 24)
+            let s4 = std.bytes.load_u64_le(secret, s_at + 32)
+            let s5 = std.bytes.load_u64_le(secret, s_at + 40)
+            let s6 = std.bytes.load_u64_le(secret, s_at + 48)
+            let s7 = std.bytes.load_u64_le(secret, s_at + 56)
+            let s8 = std.bytes.load_u64_le(secret, s_at + 64)
+
+            let d0 = std.bytes.load_u64_le(data, d_at)
+            let d1 = std.bytes.load_u64_le(data, d_at + 8)
+            let k0 = d0 ^ s0
+            let k1 = d1 ^ s1
+            a0 += d1 + k0.to_u32().to_u64() * (k0 >> 32)
+            a1 += d0 + k1.to_u32().to_u64() * (k1 >> 32)
+
+            let d2 = std.bytes.load_u64_le(data, d_at + 16)
+            let d3 = std.bytes.load_u64_le(data, d_at + 24)
+            let k2 = d2 ^ s2
+            let k3 = d3 ^ s3
+            a2 += d3 + k2.to_u32().to_u64() * (k2 >> 32)
+            a3 += d2 + k3.to_u32().to_u64() * (k3 >> 32)
+
+            let d4 = std.bytes.load_u64_le(data, d_at + 32)
+            let d5 = std.bytes.load_u64_le(data, d_at + 40)
+            let k4 = d4 ^ s4
+            let k5 = d5 ^ s5
+            a4 += d5 + k4.to_u32().to_u64() * (k4 >> 32)
+            a5 += d4 + k5.to_u32().to_u64() * (k5 >> 32)
+
+            let d6 = std.bytes.load_u64_le(data, d_at + 48)
+            let d7 = std.bytes.load_u64_le(data, d_at + 56)
+            let k6 = d6 ^ s6
+            let k7 = d7 ^ s7
+            a6 += d7 + k6.to_u32().to_u64() * (k6 >> 32)
+            a7 += d6 + k7.to_u32().to_u64() * (k7 >> 32)
+
+            let e0 = std.bytes.load_u64_le(data, d_at + 64)
+            let e1 = std.bytes.load_u64_le(data, d_at + 72)
+            let m0 = e0 ^ s1
+            let m1 = e1 ^ s2
+            a0 += e1 + m0.to_u32().to_u64() * (m0 >> 32)
+            a1 += e0 + m1.to_u32().to_u64() * (m1 >> 32)
+
+            let e2 = std.bytes.load_u64_le(data, d_at + 80)
+            let e3 = std.bytes.load_u64_le(data, d_at + 88)
+            let m2 = e2 ^ s3
+            let m3 = e3 ^ s4
+            a2 += e3 + m2.to_u32().to_u64() * (m2 >> 32)
+            a3 += e2 + m3.to_u32().to_u64() * (m3 >> 32)
+
+            let e4 = std.bytes.load_u64_le(data, d_at + 96)
+            let e5 = std.bytes.load_u64_le(data, d_at + 104)
+            let m4 = e4 ^ s5
+            let m5 = e5 ^ s6
+            a4 += e5 + m4.to_u32().to_u64() * (m4 >> 32)
+            a5 += e4 + m5.to_u32().to_u64() * (m5 >> 32)
+
+            let e6 = std.bytes.load_u64_le(data, d_at + 112)
+            let e7 = std.bytes.load_u64_le(data, d_at + 120)
+            let m6 = e6 ^ s7
+            let m7 = e7 ^ s8
+            a6 += e7 + m6.to_u32().to_u64() * (m6 >> 32)
+            a7 += e6 + m7.to_u32().to_u64() * (m7 >> 32)
+
+            d_at += 128
+            s_at += 16
+        }
+    }
+
+    if rem > 0 {
+        let d_max = data.len() - STRIPE_LEN
+        let s_max = secret.len() - STRIPE_LEN
+        if d_at <= d_max && s_at <= s_max {
+            let d0 = std.bytes.load_u64_le(data, d_at)
+            let d1 = std.bytes.load_u64_le(data, d_at + 8)
+            let k0 = d0 ^ std.bytes.load_u64_le(secret, s_at)
+            let k1 = d1 ^ std.bytes.load_u64_le(secret, s_at + 8)
+            a0 += d1 + k0.to_u32().to_u64() * (k0 >> 32)
+            a1 += d0 + k1.to_u32().to_u64() * (k1 >> 32)
+
+            let d2 = std.bytes.load_u64_le(data, d_at + 16)
+            let d3 = std.bytes.load_u64_le(data, d_at + 24)
+            let k2 = d2 ^ std.bytes.load_u64_le(secret, s_at + 16)
+            let k3 = d3 ^ std.bytes.load_u64_le(secret, s_at + 24)
+            a2 += d3 + k2.to_u32().to_u64() * (k2 >> 32)
+            a3 += d2 + k3.to_u32().to_u64() * (k3 >> 32)
+
+            let d4 = std.bytes.load_u64_le(data, d_at + 32)
+            let d5 = std.bytes.load_u64_le(data, d_at + 40)
+            let k4 = d4 ^ std.bytes.load_u64_le(secret, s_at + 32)
+            let k5 = d5 ^ std.bytes.load_u64_le(secret, s_at + 40)
+            a4 += d5 + k4.to_u32().to_u64() * (k4 >> 32)
+            a5 += d4 + k5.to_u32().to_u64() * (k5 >> 32)
+
+            let d6 = std.bytes.load_u64_le(data, d_at + 48)
+            let d7 = std.bytes.load_u64_le(data, d_at + 56)
+            let k6 = d6 ^ std.bytes.load_u64_le(secret, s_at + 48)
+            let k7 = d7 ^ std.bytes.load_u64_le(secret, s_at + 56)
+            a6 += d7 + k6.to_u32().to_u64() * (k6 >> 32)
+            a7 += d6 + k7.to_u32().to_u64() * (k7 >> 32)
+        }
+    }
+}
+
+/// Compact single-stripe loop used by cold paths (`state_digest_long`, custom secret lengths)
+/// to avoid code-size bloat while keeping zero bounds-check traps.
+@inline(always)
+@overflow(wrap)
+priv fn accumulate_stripes_lanes_compact(
+    mut a0: u64,
+    mut a1: u64,
+    mut a2: u64,
+    mut a3: u64,
+    mut a4: u64,
+    mut a5: u64,
+    mut a6: u64,
+    mut a7: u64,
+    data: [u8],
+    data_off: u64,
+    secret: [u8],
+    sec_off: u64,
+    stripe_count: u64,
+) {
+    if stripe_count == 0 || data.len() < STRIPE_LEN || secret.len() < STRIPE_LEN {
+        return
+    }
+    let d_max = data.len() - STRIPE_LEN
+    let s_max = secret.len() - STRIPE_LEN
+    let d_at = data_off
+    let s_at = sec_off
+    let rem = stripe_count
+    while rem > 0 && d_at <= d_max && s_at <= s_max {
+        rem -= 1
+        let d0 = std.bytes.load_u64_le(data, d_at)
+        let d1 = std.bytes.load_u64_le(data, d_at + 8)
+        let k0 = d0 ^ std.bytes.load_u64_le(secret, s_at)
+        let k1 = d1 ^ std.bytes.load_u64_le(secret, s_at + 8)
+        a0 += d1 + k0.to_u32().to_u64() * (k0 >> 32)
+        a1 += d0 + k1.to_u32().to_u64() * (k1 >> 32)
+
+        let d2 = std.bytes.load_u64_le(data, d_at + 16)
+        let d3 = std.bytes.load_u64_le(data, d_at + 24)
+        let k2 = d2 ^ std.bytes.load_u64_le(secret, s_at + 16)
+        let k3 = d3 ^ std.bytes.load_u64_le(secret, s_at + 24)
+        a2 += d3 + k2.to_u32().to_u64() * (k2 >> 32)
+        a3 += d2 + k3.to_u32().to_u64() * (k3 >> 32)
+
+        let d4 = std.bytes.load_u64_le(data, d_at + 32)
+        let d5 = std.bytes.load_u64_le(data, d_at + 40)
+        let k4 = d4 ^ std.bytes.load_u64_le(secret, s_at + 32)
+        let k5 = d5 ^ std.bytes.load_u64_le(secret, s_at + 40)
+        a4 += d5 + k4.to_u32().to_u64() * (k4 >> 32)
+        a5 += d4 + k5.to_u32().to_u64() * (k5 >> 32)
+
+        let d6 = std.bytes.load_u64_le(data, d_at + 48)
+        let d7 = std.bytes.load_u64_le(data, d_at + 56)
+        let k6 = d6 ^ std.bytes.load_u64_le(secret, s_at + 48)
+        let k7 = d7 ^ std.bytes.load_u64_le(secret, s_at + 56)
+        a6 += d7 + k6.to_u32().to_u64() * (k6 >> 32)
+        a7 += d6 + k7.to_u32().to_u64() * (k7 >> 32)
+
+        d_at += STRIPE_LEN
+        s_at += SECRET_CONSUME_RATE
+    }
+}
+
+/// Accumulates a single 64-byte stripe directly into scalar lanes with explicit bounds guard.
+@inline(always)
+@overflow(wrap)
+priv fn accumulate_one_stripe_lanes(
+    mut a0: u64,
+    mut a1: u64,
+    mut a2: u64,
+    mut a3: u64,
+    mut a4: u64,
+    mut a5: u64,
+    mut a6: u64,
+    mut a7: u64,
+    data: [u8],
+    d_at: u64,
+    secret: [u8],
+    s_at: u64,
+) {
+    if d_at > data.len() || data.len() - d_at < STRIPE_LEN {
+        return
+    }
+    if s_at > secret.len() || secret.len() - s_at < STRIPE_LEN {
+        return
+    }
+    let d0 = std.bytes.load_u64_le(data, d_at)
+    let d1 = std.bytes.load_u64_le(data, d_at + 8)
+    let k0 = d0 ^ std.bytes.load_u64_le(secret, s_at)
+    let k1 = d1 ^ std.bytes.load_u64_le(secret, s_at + 8)
+    a0 += d1 + k0.to_u32().to_u64() * (k0 >> 32)
+    a1 += d0 + k1.to_u32().to_u64() * (k1 >> 32)
+
+    let d2 = std.bytes.load_u64_le(data, d_at + 16)
+    let d3 = std.bytes.load_u64_le(data, d_at + 24)
+    let k2 = d2 ^ std.bytes.load_u64_le(secret, s_at + 16)
+    let k3 = d3 ^ std.bytes.load_u64_le(secret, s_at + 24)
+    a2 += d3 + k2.to_u32().to_u64() * (k2 >> 32)
+    a3 += d2 + k3.to_u32().to_u64() * (k3 >> 32)
+
+    let d4 = std.bytes.load_u64_le(data, d_at + 32)
+    let d5 = std.bytes.load_u64_le(data, d_at + 40)
+    let k4 = d4 ^ std.bytes.load_u64_le(secret, s_at + 32)
+    let k5 = d5 ^ std.bytes.load_u64_le(secret, s_at + 40)
+    a4 += d5 + k4.to_u32().to_u64() * (k4 >> 32)
+    a5 += d4 + k5.to_u32().to_u64() * (k5 >> 32)
+
+    let d6 = std.bytes.load_u64_le(data, d_at + 48)
+    let d7 = std.bytes.load_u64_le(data, d_at + 56)
+    let k6 = d6 ^ std.bytes.load_u64_le(secret, s_at + 48)
+    let k7 = d7 ^ std.bytes.load_u64_le(secret, s_at + 56)
+    a6 += d7 + k6.to_u32().to_u64() * (k6 >> 32)
+    a7 += d6 + k7.to_u32().to_u64() * (k7 >> 32)
+}
+
+/// Scrambles all 8 scalar accumulator lanes using `secret[sec_off..sec_off + 64]`
+/// (`XXH3_scrambleAcc`).
+@inline(always)
+@overflow(wrap)
+priv fn scramble_lanes(
+    mut a0: u64,
+    mut a1: u64,
+    mut a2: u64,
+    mut a3: u64,
+    mut a4: u64,
+    mut a5: u64,
+    mut a6: u64,
+    mut a7: u64,
+    secret: [u8],
+    sec_off: u64,
+) {
+    if sec_off > secret.len() || secret.len() - sec_off < STRIPE_LEN {
+        return
+    }
+    a0 = ((a0 ^ (a0 >> 47)) ^ std.bytes.load_u64_le(secret, sec_off)) * PRIME32_1
+    a1 = ((a1 ^ (a1 >> 47)) ^ std.bytes.load_u64_le(secret, sec_off + 8)) * PRIME32_1
+    a2 = ((a2 ^ (a2 >> 47)) ^ std.bytes.load_u64_le(secret, sec_off + 16)) * PRIME32_1
+    a3 = ((a3 ^ (a3 >> 47)) ^ std.bytes.load_u64_le(secret, sec_off + 24)) * PRIME32_1
+    a4 = ((a4 ^ (a4 >> 47)) ^ std.bytes.load_u64_le(secret, sec_off + 32)) * PRIME32_1
+    a5 = ((a5 ^ (a5 >> 47)) ^ std.bytes.load_u64_le(secret, sec_off + 40)) * PRIME32_1
+    a6 = ((a6 ^ (a6 >> 47)) ^ std.bytes.load_u64_le(secret, sec_off + 48)) * PRIME32_1
+    a7 = ((a7 ^ (a7 >> 47)) ^ std.bytes.load_u64_le(secret, sec_off + 56)) * PRIME32_1
+}
+
+/// Accumulates one full 1024-byte block (16 stripes) from `blk[0..1024]` with a 192-byte
+/// `secret` and scrambles all 8 scalar lanes.
+///
+/// Unrolled 2× (8 pairs of stripes) so consecutive stripes share 7 of 8 secret words in
+/// registers, cutting secret loads from 5/stripe to 2/stripe with zero register spills.
+@inline(always)
+@overflow(wrap)
+priv fn accumulate_and_scramble_block_192(
+    mut a0: u64,
+    mut a1: u64,
+    mut a2: u64,
+    mut a3: u64,
+    mut a4: u64,
+    mut a5: u64,
+    mut a6: u64,
+    mut a7: u64,
+    blk: [u8],
+    secret: [u8],
+) {
+    if blk.len() < 1024 || secret.len() < SECRET_DEFAULT_SIZE {
+        return
+    }
+    let d_at: u64 = 0
+    let s_at: u64 = 0
+    for _ in 0..8u64 {
+        let s0 = std.bytes.load_u64_le(secret, s_at)
+        let s1 = std.bytes.load_u64_le(secret, s_at + 8)
+        let s2 = std.bytes.load_u64_le(secret, s_at + 16)
+        let s3 = std.bytes.load_u64_le(secret, s_at + 24)
+        let s4 = std.bytes.load_u64_le(secret, s_at + 32)
+        let s5 = std.bytes.load_u64_le(secret, s_at + 40)
+        let s6 = std.bytes.load_u64_le(secret, s_at + 48)
+        let s7 = std.bytes.load_u64_le(secret, s_at + 56)
+        let s8 = std.bytes.load_u64_le(secret, s_at + 64)
+
+        let d0 = std.bytes.load_u64_le(blk, d_at)
+        let d1 = std.bytes.load_u64_le(blk, d_at + 8)
+        let k0 = d0 ^ s0
+        let k1 = d1 ^ s1
+        a0 += d1 + k0.to_u32().to_u64() * (k0 >> 32)
+        a1 += d0 + k1.to_u32().to_u64() * (k1 >> 32)
+
+        let d2 = std.bytes.load_u64_le(blk, d_at + 16)
+        let d3 = std.bytes.load_u64_le(blk, d_at + 24)
+        let k2 = d2 ^ s2
+        let k3 = d3 ^ s3
+        a2 += d3 + k2.to_u32().to_u64() * (k2 >> 32)
+        a3 += d2 + k3.to_u32().to_u64() * (k3 >> 32)
+
+        let d4 = std.bytes.load_u64_le(blk, d_at + 32)
+        let d5 = std.bytes.load_u64_le(blk, d_at + 40)
+        let k4 = d4 ^ s4
+        let k5 = d5 ^ s5
+        a4 += d5 + k4.to_u32().to_u64() * (k4 >> 32)
+        a5 += d4 + k5.to_u32().to_u64() * (k5 >> 32)
+
+        let d6 = std.bytes.load_u64_le(blk, d_at + 48)
+        let d7 = std.bytes.load_u64_le(blk, d_at + 56)
+        let k6 = d6 ^ s6
+        let k7 = d7 ^ s7
+        a6 += d7 + k6.to_u32().to_u64() * (k6 >> 32)
+        a7 += d6 + k7.to_u32().to_u64() * (k7 >> 32)
+
+        let e0 = std.bytes.load_u64_le(blk, d_at + 64)
+        let e1 = std.bytes.load_u64_le(blk, d_at + 72)
+        let m0 = e0 ^ s1
+        let m1 = e1 ^ s2
+        a0 += e1 + m0.to_u32().to_u64() * (m0 >> 32)
+        a1 += e0 + m1.to_u32().to_u64() * (m1 >> 32)
+
+        let e2 = std.bytes.load_u64_le(blk, d_at + 80)
+        let e3 = std.bytes.load_u64_le(blk, d_at + 88)
+        let m2 = e2 ^ s3
+        let m3 = e3 ^ s4
+        a2 += e3 + m2.to_u32().to_u64() * (m2 >> 32)
+        a3 += e2 + m3.to_u32().to_u64() * (m3 >> 32)
+
+        let e4 = std.bytes.load_u64_le(blk, d_at + 96)
+        let e5 = std.bytes.load_u64_le(blk, d_at + 104)
+        let m4 = e4 ^ s5
+        let m5 = e5 ^ s6
+        a4 += e5 + m4.to_u32().to_u64() * (m4 >> 32)
+        a5 += e4 + m5.to_u32().to_u64() * (m5 >> 32)
+
+        let e6 = std.bytes.load_u64_le(blk, d_at + 112)
+        let e7 = std.bytes.load_u64_le(blk, d_at + 120)
+        let m6 = e6 ^ s7
+        let m7 = e7 ^ s8
+        a6 += e7 + m6.to_u32().to_u64() * (m6 >> 32)
+        a7 += e6 + m7.to_u32().to_u64() * (m7 >> 32)
+
+        d_at += 128
+        s_at += 16
+    }
+
+    scramble_lanes(mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7, secret, 128)
+}
+
+/// Flushes the 4-stripe (256-byte) internal buffer for a 192-byte secret without
+/// duplicating the full 1024-byte block loop.
+@inline(always)
+@overflow(wrap)
+priv fn consume_buf_192_lanes(
+    mut a0: u64,
+    mut a1: u64,
+    mut a2: u64,
+    mut a3: u64,
+    mut a4: u64,
+    mut a5: u64,
+    mut a6: u64,
+    mut a7: u64,
+    mut stripes_so_far: u64,
+    buf: [u8; 256],
+    secret: [u8],
+) {
+    if stripes_so_far >= 16 || secret.len() < SECRET_DEFAULT_SIZE {
+        return
+    }
+    let rem = INTERNAL_BUFFER_STRIPES
+    let at: u64 = 0
+    let to_end = 16 - stripes_so_far
+    if rem >= to_end {
+        accumulate_stripes_lanes(
+            mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+            buf, 0, secret, stripes_so_far * SECRET_CONSUME_RATE, to_end,
+        )
+        scramble_lanes(
+            mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+            secret, 128,
+        )
+        at = to_end * STRIPE_LEN
+        rem -= to_end
+        stripes_so_far = 0
+    }
+    if rem > 0 {
+        accumulate_stripes_lanes(
+            mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+            buf, at, secret, stripes_so_far * SECRET_CONSUME_RATE, rem,
+        )
+        stripes_so_far += rem
+    }
+}
+
+/// Consumes `stripe_count` stripes from `data[data_off..]` across 1024-byte block boundaries
+/// for a 192-byte secret, keeping all 8 lanes in registers and using the 2× unrolled block
+/// kernel for full blocks.
+@inline(always)
+@overflow(wrap)
+priv fn consume_stripes_192_lanes(
+    mut a0: u64,
+    mut a1: u64,
+    mut a2: u64,
+    mut a3: u64,
+    mut a4: u64,
+    mut a5: u64,
+    mut a6: u64,
+    mut a7: u64,
+    mut stripes_so_far: u64,
+    data: [u8],
+    data_off: u64,
+    stripe_count: u64,
+    secret: [u8],
+) -> u64 {
+    let at = data_off
+    let rem = stripe_count
+    if stripes_so_far >= 16 || secret.len() < SECRET_DEFAULT_SIZE {
+        return at
+    }
+    let to_end = 16 - stripes_so_far
+    if rem >= to_end {
+        if stripes_so_far > 0 {
+            accumulate_stripes_lanes(
+                mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+                data, at, secret, stripes_so_far * SECRET_CONSUME_RATE, to_end,
+            )
+            scramble_lanes(
+                mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+                secret, 128,
+            )
+            at += to_end * STRIPE_LEN
+            rem -= to_end
+            stripes_so_far = 0
+        }
+        if data.len() >= 1024 {
+            let block_max = data.len() - 1024
+            while rem >= 16 && at <= block_max {
+                accumulate_and_scramble_block_192(
+                    mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+                    data[at..at + 1024], secret,
+                )
+                at += 1024
+                rem -= 16
+            }
+        }
+    }
+    if rem > 0 {
+        accumulate_stripes_lanes(
+            mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+            data, at, secret, stripes_so_far * SECRET_CONSUME_RATE, rem,
+        )
+        at += rem * STRIPE_LEN
+        stripes_so_far += rem
+    }
+    at
+}
+
+/// Consumes `stripe_count` stripes from `data[data_off..]` across block boundaries for any
+/// validated custom secret, updating `stripes_so_far` and returning the new byte offset.
+@inline(always)
+@overflow(wrap)
+priv fn consume_stripes_lanes(
+    mut a0: u64,
+    mut a1: u64,
+    mut a2: u64,
+    mut a3: u64,
+    mut a4: u64,
+    mut a5: u64,
+    mut a6: u64,
+    mut a7: u64,
+    mut stripes_so_far: u64,
+    stripes_per_block: u64,
+    data: [u8],
+    data_off: u64,
+    stripe_count: u64,
+    secret: [u8],
+    secret_limit: u64,
+) -> u64 {
+    let at = data_off
+    let rem = stripe_count
+    if stripes_per_block == 0 || stripes_so_far >= stripes_per_block {
+        return at
+    }
+    let sec_off = stripes_so_far * SECRET_CONSUME_RATE
+
+    if rem >= stripes_per_block - stripes_so_far {
+        let batch = stripes_per_block - stripes_so_far
+        loop {
+            accumulate_stripes_lanes_compact(
+                mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+                data, at, secret, sec_off, batch,
+            )
+            scramble_lanes(
+                mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+                secret, secret_limit,
+            )
+            at += batch * STRIPE_LEN
+            rem -= batch
+            batch = stripes_per_block
+            sec_off = 0
+            if rem < stripes_per_block { break }
+        }
+        stripes_so_far = 0
+    }
+    if rem > 0 {
+        accumulate_stripes_lanes_compact(
+            mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+            data, at, secret, sec_off, rem,
+        )
+        at += rem * STRIPE_LEN
+        stripes_so_far += rem
+    }
+    at
+}
+
+/// Out-of-line long-input loop for non-default custom secret lengths (`secret.len() != 192`).
+@inline(never)
+@overflow(wrap)
+priv fn hash_long_loop_custom(mut acc: [u64; 8], data: [u8], secret: [u8]) {
+    let len = data.len()
+    let secret_len = secret.len()
+    if len <= MIDSIZE_MAX || secret_len < SECRET_SIZE_MIN {
+        return
+    }
+    let a0 = acc[0]
+    let a1 = acc[1]
+    let a2 = acc[2]
+    let a3 = acc[3]
+    let a4 = acc[4]
+    let a5 = acc[5]
+    let a6 = acc[6]
+    let a7 = acc[7]
+
+    let secret_limit = secret_len - STRIPE_LEN
+    let stripes_per_block = secret_limit / SECRET_CONSUME_RATE
+    let block_len = STRIPE_LEN * stripes_per_block
+    let nb_blocks = (len - 1) / block_len
+    let at: u64 = 0
+    for _ in 0..nb_blocks {
+        accumulate_stripes_lanes(
+            mut a0, mut a1, mut a2, mut a3,
+            mut a4, mut a5, mut a6, mut a7,
+            data, at, secret, 0, stripes_per_block,
+        )
+        scramble_lanes(
+            mut a0, mut a1, mut a2, mut a3,
+            mut a4, mut a5, mut a6, mut a7,
+            secret, secret_limit,
+        )
+        at += block_len
+    }
+    let rem_stripes = ((len - 1) - block_len * nb_blocks) / STRIPE_LEN
+    accumulate_stripes_lanes(
+        mut a0, mut a1, mut a2, mut a3,
+        mut a4, mut a5, mut a6, mut a7,
+        data, at, secret, 0, rem_stripes,
+    )
+    accumulate_one_stripe_lanes(
+        mut a0, mut a1, mut a2, mut a3,
+        mut a4, mut a5, mut a6, mut a7,
+        data, len - STRIPE_LEN, secret, secret_limit - SECRET_LASTACC_START,
+    )
+
+    acc[0] = a0
+    acc[1] = a1
+    acc[2] = a2
+    acc[3] = a3
+    acc[4] = a4
+    acc[5] = a5
+    acc[6] = a6
+    acc[7] = a7
+}
+
+/// Runs the one-shot long-input accumulation loop for `data.len() > 240`
+/// (`XXH3_hashLong_internal_loop`).
+@overflow(wrap)
+priv fn hash_long_loop(mut acc: [u64; 8], data: [u8], secret: [u8]) {
+    let len = data.len()
+    let secret_len = secret.len()
+    if len <= MIDSIZE_MAX || secret_len < SECRET_SIZE_MIN {
+        return
+    }
+    if secret_len != SECRET_DEFAULT_SIZE {
+        hash_long_loop_custom(mut acc, data, secret)
+        return
+    }
+
+    let a0 = acc[0]
+    let a1 = acc[1]
+    let a2 = acc[2]
+    let a3 = acc[3]
+    let a4 = acc[4]
+    let a5 = acc[5]
+    let a6 = acc[6]
+    let a7 = acc[7]
+
+    let at: u64 = 0
+    if len > 1024 {
+        let block_end = len - 1025
+        while at <= block_end {
+            accumulate_and_scramble_block_192(
+                mut a0, mut a1, mut a2, mut a3,
+                mut a4, mut a5, mut a6, mut a7,
+                data[at..at + 1024], secret,
+            )
+            at += 1024
+        }
+    }
+    let rem_stripes = (len - 1 - at) / STRIPE_LEN
+    accumulate_stripes_lanes(
+        mut a0, mut a1, mut a2, mut a3,
+        mut a4, mut a5, mut a6, mut a7,
+        data, at, secret, 0, rem_stripes,
+    )
+    accumulate_one_stripe_lanes(
+        mut a0, mut a1, mut a2, mut a3,
+        mut a4, mut a5, mut a6, mut a7,
+        data, len - STRIPE_LEN, secret, 128 - SECRET_LASTACC_START,
+    )
+
+    acc[0] = a0
+    acc[1] = a1
+    acc[2] = a2
+    acc[3] = a3
+    acc[4] = a4
+    acc[5] = a5
+    acc[6] = a6
+    acc[7] = a7
+}
+
+/// Merges all 8 accumulators with `secret[sec_off..sec_off + 64]` and `start`
+/// (`XXH3_mergeAccs`).
+@inline(always)
+@overflow(wrap)
+priv fn merge_accs(acc: [u64; 8], secret: [u8], sec_off: u64, start: u64) -> u64 {
+    if sec_off > secret.len() || secret.len() - sec_off < STRIPE_LEN {
+        return 0
+    }
+    let result = start
+    result += mul128_fold64(
+        acc[0] ^ std.bytes.load_u64_le(secret, sec_off),
+        acc[1] ^ std.bytes.load_u64_le(secret, sec_off + 8),
+    )
+    result += mul128_fold64(
+        acc[2] ^ std.bytes.load_u64_le(secret, sec_off + 16),
+        acc[3] ^ std.bytes.load_u64_le(secret, sec_off + 24),
+    )
+    result += mul128_fold64(
+        acc[4] ^ std.bytes.load_u64_le(secret, sec_off + 32),
+        acc[5] ^ std.bytes.load_u64_le(secret, sec_off + 40),
+    )
+    result += mul128_fold64(
+        acc[6] ^ std.bytes.load_u64_le(secret, sec_off + 48),
+        acc[7] ^ std.bytes.load_u64_le(secret, sec_off + 56),
+    )
+    avalanche(result)
+}
+
+/// Finalizes the 64-bit digest from accumulated long-input lanes (`XXH3_finalizeLong_64b`).
+@inline
+@overflow(wrap)
+priv fn finalize_long_64(acc: [u64; 8], secret: [u8], total_len: u64) -> u64 {
+    merge_accs(acc, secret, SECRET_MERGEACCS_START, total_len * PRIME64_1)
+}
+
+/// Finalizes the 128-bit digest from accumulated long-input lanes (`XXH3_finalizeLong_128b`).
+@inline
+@overflow(wrap)
+priv fn finalize_long_128(acc: [u64; 8], secret: [u8], total_len: u64) -> Digest128 {
+    let low = finalize_long_64(acc, secret, total_len)
+    if secret.len() < STRIPE_LEN + SECRET_MERGEACCS_START {
+        return Digest128 { high: 0, low }
+    }
+    let high_off = secret.len() - STRIPE_LEN - SECRET_MERGEACCS_START
+    let high = merge_accs(acc, secret, high_off, ~(total_len * PRIME64_2))
+    Digest128 { high, low }
+}

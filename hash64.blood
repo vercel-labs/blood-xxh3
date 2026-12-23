@@ -1,0 +1,328 @@
+/// One-shot 64-bit XXH3 hashing (`XXH3_64bits*`) and shared short/mid dispatch helpers.
+namespace xxh3
+
+/// Hashes a 1..=3 byte input (`XXH3_len_1to3_64b`).
+@inline(always)
+@overflow(wrap)
+priv fn len_1to3_64(data: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    let c1 = data[0]
+    let c2 = data[len >> 1]
+    let c3 = data[len - 1]
+    let combined = (c1.to_u32() << 16) | (c2.to_u32() << 24) | c3.to_u32() | (len.to_u32() << 8)
+    let bitflip = (std.bytes.load_u32_le(secret, 0) ^ std.bytes.load_u32_le(secret, 4)).to_u64() + seed
+    avalanche_xxh64(combined.to_u64() ^ bitflip)
+}
+
+/// Hashes a 4..=8 byte input (`XXH3_len_4to8_64b`).
+@inline(always)
+@overflow(wrap)
+priv fn len_4to8_64(data: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    let s = seed ^ (seed.to_u32().swap_bytes().to_u64() << 32)
+    let in1 = std.bytes.load_u32_le(data, 0)
+    let in2 = std.bytes.load_u32_le(data, len - 4)
+    let bitflip = (std.bytes.load_u64_le(secret, 8) ^ std.bytes.load_u64_le(secret, 16)) - s
+    let in64 = in2.to_u64() + (in1.to_u64() << 32)
+    rrmxmx(in64 ^ bitflip, len)
+}
+
+/// Hashes a 9..=16 byte input (`XXH3_len_9to16_64b`).
+@inline(always)
+@overflow(wrap)
+priv fn len_9to16_64(data: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    let bf1 = (std.bytes.load_u64_le(secret, 24) ^ std.bytes.load_u64_le(secret, 32)) + seed
+    let bf2 = (std.bytes.load_u64_le(secret, 40) ^ std.bytes.load_u64_le(secret, 48)) - seed
+    let in_lo = std.bytes.load_u64_le(data, 0) ^ bf1
+    let in_hi = std.bytes.load_u64_le(data, len - 8) ^ bf2
+    let acc = len + in_lo.swap_bytes() + in_hi + mul128_fold64(in_lo, in_hi)
+    avalanche(acc)
+}
+
+/// Hashes a 0..=16 byte input (`XXH3_len_0to16_64b`).
+@inline(always)
+priv fn len_0to16_64(data: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    if len > 8 {
+        return len_9to16_64(data, secret, seed)
+    }
+    if len >= 4 {
+        return len_4to8_64(data, secret, seed)
+    }
+    if len > 0 {
+        return len_1to3_64(data, secret, seed)
+    }
+    avalanche_xxh64(seed ^ (std.bytes.load_u64_le(secret, 56) ^ std.bytes.load_u64_le(secret, 64)))
+}
+
+/// Hashes a 17..=128 byte input (`XXH3_len_17to128_64b`).
+@inline(never)
+@overflow(wrap)
+priv fn len_17to128_64(data: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    if len <= 16 || len > 128 || secret.len() < SECRET_SIZE_MIN {
+        return 0
+    }
+    let acc = len * PRIME64_1
+    if len > 32 {
+        if len > 64 {
+            if len > 96 {
+                acc += mix16(data, 48, secret, 96, seed)
+                acc += mix16(data, len - 64, secret, 112, seed)
+            }
+            acc += mix16(data, 32, secret, 64, seed)
+            acc += mix16(data, len - 48, secret, 80, seed)
+        }
+        acc += mix16(data, 16, secret, 32, seed)
+        acc += mix16(data, len - 32, secret, 48, seed)
+    }
+    acc += mix16(data, 0, secret, 0, seed)
+    acc += mix16(data, len - 16, secret, 16, seed)
+    avalanche(acc)
+}
+
+/// Unseeded (`seed == 0`) 17..=128 byte 64-bit XXH3 path.
+@inline(never)
+@overflow(wrap)
+priv fn len_17to128_64_unseeded(data: [u8], secret: [u8]) -> u64 {
+    let len = data.len()
+    if len <= 16 || len > 128 || secret.len() < SECRET_SIZE_MIN {
+        return 0
+    }
+    let acc = len * PRIME64_1
+    if len > 32 {
+        if len > 64 {
+            if len > 96 {
+                acc += mix16_unseeded(data, 48, secret, 96)
+                acc += mix16_unseeded(data, len - 64, secret, 112)
+            }
+            acc += mix16_unseeded(data, 32, secret, 64)
+            acc += mix16_unseeded(data, len - 48, secret, 80)
+        }
+        acc += mix16_unseeded(data, 16, secret, 32)
+        acc += mix16_unseeded(data, len - 32, secret, 48)
+    }
+    acc += mix16_unseeded(data, 0, secret, 0)
+    acc += mix16_unseeded(data, len - 16, secret, 16)
+    avalanche(acc)
+}
+
+/// Hashes a 129..=240 byte input (`XXH3_len_129to240_64b`).
+@inline(never)
+@overflow(wrap)
+priv fn len_129to240_64(data: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    if len <= 128 || len > MIDSIZE_MAX || secret.len() < SECRET_SIZE_MIN {
+        return 0
+    }
+    let acc = len * PRIME64_1
+    acc += mix16(data, 0, secret, 0, seed)
+    acc += mix16(data, 16, secret, 16, seed)
+    acc += mix16(data, 32, secret, 32, seed)
+    acc += mix16(data, 48, secret, 48, seed)
+    acc += mix16(data, 64, secret, 64, seed)
+    acc += mix16(data, 80, secret, 80, seed)
+    acc += mix16(data, 96, secret, 96, seed)
+    acc += mix16(data, 112, secret, 112, seed)
+    acc = avalanche(acc)
+    let acc_end = mix16(
+        data,
+        len - 16,
+        secret,
+        SECRET_SIZE_MIN - MIDSIZE_LASTOFFSET,
+        seed,
+    )
+    if len >= 144 {
+        acc_end += mix16(data, 128, secret, MIDSIZE_STARTOFFSET, seed)
+        if len >= 160 {
+            acc_end += mix16(data, 144, secret, MIDSIZE_STARTOFFSET + 16, seed)
+            if len >= 176 {
+                acc_end += mix16(data, 160, secret, MIDSIZE_STARTOFFSET + 32, seed)
+                if len >= 192 {
+                    acc_end += mix16(data, 176, secret, MIDSIZE_STARTOFFSET + 48, seed)
+                    if len >= 208 {
+                        acc_end += mix16(data, 192, secret, MIDSIZE_STARTOFFSET + 64, seed)
+                        if len >= 224 {
+                            acc_end += mix16(data, 208, secret, MIDSIZE_STARTOFFSET + 80, seed)
+                            if len >= 240 {
+                                acc_end += mix16(data, 224, secret, MIDSIZE_STARTOFFSET + 96, seed)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    avalanche(acc + acc_end)
+}
+
+/// Unseeded (`seed == 0`) 129..=240 byte 64-bit XXH3 path.
+@inline(never)
+@overflow(wrap)
+priv fn len_129to240_64_unseeded(data: [u8], secret: [u8]) -> u64 {
+    let len = data.len()
+    if len <= 128 || len > MIDSIZE_MAX || secret.len() < SECRET_SIZE_MIN {
+        return 0
+    }
+    let acc = len * PRIME64_1
+    acc += mix16_unseeded(data, 0, secret, 0)
+    acc += mix16_unseeded(data, 16, secret, 16)
+    acc += mix16_unseeded(data, 32, secret, 32)
+    acc += mix16_unseeded(data, 48, secret, 48)
+    acc += mix16_unseeded(data, 64, secret, 64)
+    acc += mix16_unseeded(data, 80, secret, 80)
+    acc += mix16_unseeded(data, 96, secret, 96)
+    acc += mix16_unseeded(data, 112, secret, 112)
+    acc = avalanche(acc)
+    let acc_end = mix16_unseeded(
+        data,
+        len - 16,
+        secret,
+        SECRET_SIZE_MIN - MIDSIZE_LASTOFFSET,
+    )
+    if len >= 144 {
+        acc_end += mix16_unseeded(data, 128, secret, MIDSIZE_STARTOFFSET)
+        if len >= 160 {
+            acc_end += mix16_unseeded(data, 144, secret, MIDSIZE_STARTOFFSET + 16)
+            if len >= 176 {
+                acc_end += mix16_unseeded(data, 160, secret, MIDSIZE_STARTOFFSET + 32)
+                if len >= 192 {
+                    acc_end += mix16_unseeded(data, 176, secret, MIDSIZE_STARTOFFSET + 48)
+                    if len >= 208 {
+                        acc_end += mix16_unseeded(data, 192, secret, MIDSIZE_STARTOFFSET + 64)
+                        if len >= 224 {
+                            acc_end += mix16_unseeded(data, 208, secret, MIDSIZE_STARTOFFSET + 80)
+                            if len >= 240 {
+                                acc_end += mix16_unseeded(data, 224, secret, MIDSIZE_STARTOFFSET + 96)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    avalanche(acc + acc_end)
+}
+
+/// Dispatches unseeded 64-bit XXH3 hashing for inputs up to [[MIDSIZE_MAX]] (240) bytes.
+@inline(always)
+priv fn hash64_short_or_mid_unseeded(data: [u8], secret: [u8]) -> u64 {
+    let len = data.len()
+    if len <= 16 {
+        return len_0to16_64(data, secret, 0)
+    }
+    if len <= 128 {
+        return len_17to128_64_unseeded(data, secret)
+    }
+    len_129to240_64_unseeded(data, secret)
+}
+
+/// Dispatches 64-bit XXH3 hashing for inputs up to [[MIDSIZE_MAX]] (240) bytes.
+@inline(always)
+priv fn hash64_short_or_mid(data: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    if len <= 16 {
+        return len_0to16_64(data, secret, seed)
+    }
+    if len <= 128 {
+        return len_17to128_64(data, secret, seed)
+    }
+    len_129to240_64(data, secret, seed)
+}
+
+/// Hashes a long input (`data.len() > 240`) with `secret` (`XXH3_hashLong_64b_internal`).
+@inline(never)
+priv fn hash_long_64(data: [u8], secret: [u8]) -> u64 {
+    let acc = init_acc()
+    hash_long_loop(mut acc, data, secret)
+    finalize_long_64(acc, secret, data.len())
+}
+
+/// Hashes a long input (`data.len() > 240`) with `seed`, deriving a 192-byte secret
+/// when `seed != 0` (`XXH3_hashLong_64b_withSeed`).
+@inline(never)
+priv fn hash_long_64_with_seed(data: [u8], seed: u64) -> u64 {
+    if seed == 0 {
+        return hash_long_64(data, DEFAULT_SECRET)
+    }
+    let secret = derive_secret(seed)
+    hash_long_64(data, secret)
+}
+
+/// Computes the 64-bit XXH3 hash of `data` using [[DEFAULT_SECRET]] and seed `0`
+/// (`XXH3_64bits`).
+@inline(always)
+pub fn hash64(data: [u8]) -> u64 {
+    let len = data.len()
+    if len <= 16 {
+        return len_0to16_64(data, DEFAULT_SECRET, 0)
+    }
+    if len <= 128 {
+        return len_17to128_64_unseeded(data, DEFAULT_SECRET)
+    }
+    if len <= MIDSIZE_MAX {
+        return len_129to240_64_unseeded(data, DEFAULT_SECRET)
+    }
+    hash_long_64(data, DEFAULT_SECRET)
+}
+
+/// Computes the 64-bit XXH3 hash of `data` with `seed` (`XXH3_64bits_withSeed`).
+///
+/// Inputs up to 240 bytes mix `seed` directly into [[DEFAULT_SECRET]]; longer inputs
+/// derive a 192-byte custom secret when `seed != 0`.
+@inline
+pub fn hash64_with_seed(data: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    if len <= 16 {
+        return len_0to16_64(data, DEFAULT_SECRET, seed)
+    }
+    if len <= 128 {
+        return len_17to128_64(data, DEFAULT_SECRET, seed)
+    }
+    if len <= MIDSIZE_MAX {
+        return len_129to240_64(data, DEFAULT_SECRET, seed)
+    }
+    hash_long_64_with_seed(data, seed)
+}
+
+/// Computes the 64-bit XXH3 hash of `data` using a custom `secret` and seed `0`
+/// (`XXH3_64bits_withSecret`).
+///
+/// Fails with [[Error.SecretTooShort]] when `secret.len() < SECRET_SIZE_MIN` (136 bytes).
+@inline
+pub fn hash64_with_secret(data: [u8], secret: [u8]) -> u64 fails { Error } {
+    check_secret_len(secret.len())?
+    let len = data.len()
+    if len <= 16 {
+        return len_0to16_64(data, secret, 0)
+    }
+    if len <= 128 {
+        return len_17to128_64_unseeded(data, secret)
+    }
+    if len <= MIDSIZE_MAX {
+        return len_129to240_64_unseeded(data, secret)
+    }
+    hash_long_64(data, secret)
+}
+
+/// Computes the 64-bit XXH3 hash of `data` using `seed` for inputs up to 240 bytes
+/// (with [[DEFAULT_SECRET]]) and `secret` for inputs longer than 240 bytes
+/// (`XXH3_64bits_withSecretandSeed`).
+///
+/// Fails with [[Error.SecretTooShort]] when `secret.len() < SECRET_SIZE_MIN` (136 bytes).
+@inline
+pub fn hash64_with_secret_and_seed(data: [u8], secret: [u8], seed: u64) -> u64 fails { Error } {
+    check_secret_len(secret.len())?
+    let len = data.len()
+    if len <= 16 {
+        return len_0to16_64(data, DEFAULT_SECRET, seed)
+    }
+    if len <= 128 {
+        return len_17to128_64(data, DEFAULT_SECRET, seed)
+    }
+    if len <= MIDSIZE_MAX {
+        return len_129to240_64(data, DEFAULT_SECRET, seed)
+    }
+    hash_long_64(data, secret)
+}

@@ -1,2 +1,1206 @@
-/// Tests for the `xxh3` package.
+/// Comprehensive one-shot 64-bit, 128-bit, secret generation, `Digest128`, and
+/// zero-allocation test suite for the `xxh3` package.
 namespace xxh3
+
+/// Generates the official xxHash `sanity_test.c` deterministic byte buffer.
+@overflow(wrap)
+priv fn sanity_buffer(len: u64) -> Vec<u8> {
+    let buf = Vec.with_capacity<u8>(len)
+    let byte_gen: u64 = 0x0000_0000_9E37_79B1
+    for _ in 0..len {
+        buf.push((byte_gen >> 56).to_u8())
+        byte_gen *= 0x9E37_79B1_85EB_CA8D
+    }
+    buf
+}
+
+/// Checks unseeded `hash64`, `hash128`, canonical hex, `seed == 0` parity, and
+/// `hash64 == hash128.low` invariants on `src[0..len]`.
+priv fn assert_unseeded(
+    src: [u8],
+    len: u64,
+    exp64: u64,
+    exp_lo: u64,
+    exp_hi: u64,
+    exp_hex: str,
+) needs { std.test.Asserts } requires len <= src.len() {
+    let d = src[0..len]
+    let h64 = hash64(d)
+    let h128 = hash128(d)
+    assert h64 == exp64
+    assert h128 == Digest128 { high: exp_hi, low: exp_lo }
+    assert h128.to_hex() == exp_hex
+    if (len >= 1 && len <= 3) || len > MIDSIZE_MAX {
+        assert h64 == h128.low
+    }
+    assert hash64_with_seed(d, 0) == h64
+    assert hash128_with_seed(d, 0) == h128
+}
+
+/// Checks seeded `hash64_with_seed`, `hash128_with_seed`, canonical hex, and
+/// `hash64 == hash128.low` invariants on `src[0..len]`.
+priv fn assert_seeded(
+    src: [u8],
+    seed: u64,
+    len: u64,
+    exp64: u64,
+    exp_lo: u64,
+    exp_hi: u64,
+    exp_hex: str,
+) needs { std.test.Asserts } requires len <= src.len() {
+    let d = src[0..len]
+    let h64 = hash64_with_seed(d, seed)
+    let h128 = hash128_with_seed(d, seed)
+    assert h64 == exp64
+    assert h128 == Digest128 { high: exp_hi, low: exp_lo }
+    assert h128.to_hex() == exp_hex
+    if (len >= 1 && len <= 3) || len > MIDSIZE_MAX {
+        assert h64 == h128.low
+    }
+}
+
+/// Checks custom-secret `hash64_with_secret`, `hash128_with_secret`, canonical hex,
+/// and `hash64 == hash128.low` invariants on `src[0..len]`.
+priv fn assert_secret(
+    src: [u8],
+    secret: [u8],
+    len: u64,
+    exp64: u64,
+    exp_lo: u64,
+    exp_hi: u64,
+    exp_hex: str,
+) needs { std.test.Asserts } fails { Error } requires len <= src.len() {
+    let d = src[0..len]
+    let h64 = hash64_with_secret(d, secret)?
+    let h128 = hash128_with_secret(d, secret)?
+    assert h64 == exp64
+    assert h128 == Digest128 { high: exp_hi, low: exp_lo }
+    assert h128.to_hex() == exp_hex
+    if (len >= 1 && len <= 3) || len > MIDSIZE_MAX {
+        assert h64 == h128.low
+    }
+}
+
+/// Checks all 13 short/mid lengths (`0..=240`) for custom secret `src[7..7 + secret_size]`.
+priv fn assert_secret_short_mid(src: [u8], secret: [u8])
+    needs { std.test.Asserts } fails { Error } requires src.len() >= 240 {
+    assert_secret(src, secret, 0, 0x3559_D648_78C5_C66C, 0x0059_23CC_EECB_E8AE, 0x5F70_F4EA_232F_1D38, "5f70f4ea232f1d38005923cceecbe8ae")?
+    assert_secret(src, secret, 1, 0x8A52_4514_18B2_DA4D, 0x8A52_4514_18B2_DA4D, 0x3A66_AF5A_9819_198E, "3a66af5a9819198e8a52451418b2da4d")?
+    assert_secret(src, secret, 3, 0xE9AF_9471_2FFB_C846, 0xE9AF_9471_2FFB_C846, 0x5110_3173_FA1F_0727, "51103173fa1f0727e9af94712ffbc846")?
+    assert_secret(src, secret, 4, 0x9580_6659_C700_BBA1, 0x266A_9B61_0A7A_5641, 0xCCC9_2491_4B0D_8032, "ccc924914b0d8032266a9b610a7a5641")?
+    assert_secret(src, secret, 8, 0x2A4B_7E15_8EEA_2325, 0xF668_474D_2FEE_1F92, 0x20ED_43FF_46F7_A0A1, "20ed43ff46f7a0a1f668474d2fee1f92")?
+    assert_secret(src, secret, 9, 0x2920_2011_9372_149A, 0xC3BB_F946_49C5_9DFC, 0x6AF0_9813_AF70_CFD1, "6af09813af70cfd1c3bbf94649c59dfc")?
+    assert_secret(src, secret, 16, 0x62CB_A613_B281_FF2E, 0xFE39_6195_4668_52B9, 0x4C31_7FD6_01BC_DA88, "4c317fd601bcda88fe396195466852b9")?
+    assert_secret(src, secret, 17, 0xDFFB_6E49_43FA_C2A4, 0xE94E_B461_6009_B975, 0x604C_C5EE_8F14_2950, "604cc5ee8f142950e94eb4616009b975")?
+    assert_secret(src, secret, 64, 0x65DD_3890_700E_5F6B, 0x5638_769E_D33E_3E38, 0x40EB_DA01_2DB1_8E86, "40ebda012db18e865638769ed33e3e38")?
+    assert_secret(src, secret, 128, 0xE6E3_633D_F5C7_18E2, 0xB8FE_EC0B_6B6E_AF60, 0x1DF8_CCE1_5FE3_5B2C, "1df8cce15fe35b2cb8feec0b6b6eaf60")?
+    assert_secret(src, secret, 129, 0x49E9_6035_A847_6DCF, 0x9DEF_70D8_7B89_ED7B, 0x72D4_D439_5002_B150, "72d4d4395002b1509def70d87b89ed7b")?
+    assert_secret(src, secret, 160, 0x639D_6C91_FE54_CFBA, 0x2501_96B1_551D_54A1, 0xA156_4FEC_4189_1DCF, "a1564fec41891dcf250196b1551d54a1")?
+    assert_secret(src, secret, 240, 0xDD1F_0FAF_1A81_64C0, 0x29DD_1731_7E40_CBA2, 0x8033_FD83_D433_6CA9, "8033fd83d4336ca929dd17317e40cba2")?
+}
+
+/// Checks `hash64_with_secret_and_seed` and `hash128_with_secret_and_seed` against
+/// reference vectors and verifies the `<= 240` (`with_seed`) vs `> 240` (`with_secret`) contract.
+priv fn assert_secret_and_seed(
+    src: [u8],
+    secret: [u8],
+    seed: u64,
+    len: u64,
+    exp64: u64,
+    exp_lo: u64,
+    exp_hi: u64,
+    exp_hex: str,
+) needs { std.test.Asserts } fails { Error } requires len <= src.len() {
+    let d = src[0..len]
+    let h64 = hash64_with_secret_and_seed(d, secret, seed)?
+    let h128 = hash128_with_secret_and_seed(d, secret, seed)?
+    assert h64 == exp64
+    assert h128 == Digest128 { high: exp_hi, low: exp_lo }
+    assert h128.to_hex() == exp_hex
+    if len <= MIDSIZE_MAX {
+        assert h64 == hash64_with_seed(d, seed)
+        assert h128 == hash128_with_seed(d, seed)
+    } else {
+        assert h64 == hash64_with_secret(d, secret)?
+        assert h128 == hash128_with_secret(d, secret)?
+    }
+}
+
+/// Checks `generate_secret_into` (and `generate_secret` when `secret_len == 192`).
+priv fn assert_generated_secret(
+    custom_seed: [u8],
+    secret_len: u64,
+    exp64: u64,
+    exp_lo: u64,
+    exp_hi: u64,
+    exp_hex: str,
+    first16: [u8; 16],
+    last16: [u8; 16],
+) needs { std.test.Asserts } fails { Error }
+    requires secret_len >= SECRET_SIZE_MIN && secret_len <= 512 {
+    let out: [u8; 512] = [0; 512]
+    generate_secret_into(custom_seed, mut out[0..secret_len])?
+    let sec = out[0..secret_len]
+    assert hash64(sec) == exp64
+    let h128 = hash128(sec)
+    assert h128 == Digest128 { high: exp_hi, low: exp_lo }
+    assert h128.to_hex() == exp_hex
+    assert std.bytes.eq(sec[0..16], first16)
+    assert std.bytes.eq(sec[secret_len - 16..secret_len], last16)
+    if secret_len == SECRET_DEFAULT_SIZE {
+        let fixed = generate_secret(custom_seed)
+        assert std.bytes.eq(fixed, sec)
+    }
+}
+
+/// Checks `generate_secret_from_seed` against reference hashes and boundary bytes.
+priv fn assert_derived_secret(
+    seed: u64,
+    exp64: u64,
+    exp_lo: u64,
+    exp_hi: u64,
+    exp_hex: str,
+    first16: [u8; 16],
+    last16: [u8; 16],
+) needs { std.test.Asserts } {
+    let sec = generate_secret_from_seed(seed)
+    assert sec.len() == SECRET_DEFAULT_SIZE
+    assert hash64(sec) == exp64
+    let h128 = hash128(sec)
+    assert h128 == Digest128 { high: exp_hi, low: exp_lo }
+    assert h128.to_hex() == exp_hex
+    assert std.bytes.eq(sec[0..16], first16)
+    assert std.bytes.eq(sec[176..192], last16)
+}
+
+priv fn check_short_secret_64(data: [u8], secret: [u8]) -> bool {
+    try {
+        let _ = hash64_with_secret(data, secret)?
+        false
+    } catch {
+        Error.SecretTooShort { len, min } => len == secret.len() && min == SECRET_SIZE_MIN,
+    }
+}
+
+priv fn check_short_secret_128(data: [u8], secret: [u8]) -> bool {
+    try {
+        let _ = hash128_with_secret(data, secret)?
+        false
+    } catch {
+        Error.SecretTooShort { len, min } => len == secret.len() && min == SECRET_SIZE_MIN,
+    }
+}
+
+priv fn check_short_secret_seed_64(data: [u8], secret: [u8], seed: u64) -> bool {
+    try {
+        let _ = hash64_with_secret_and_seed(data, secret, seed)?
+        false
+    } catch {
+        Error.SecretTooShort { len, min } => len == secret.len() && min == SECRET_SIZE_MIN,
+    }
+}
+
+priv fn check_short_secret_seed_128(data: [u8], secret: [u8], seed: u64) -> bool {
+    try {
+        let _ = hash128_with_secret_and_seed(data, secret, seed)?
+        false
+    } catch {
+        Error.SecretTooShort { len, min } => len == secret.len() && min == SECRET_SIZE_MIN,
+    }
+}
+
+priv fn check_short_gen_secret(custom_seed: [u8], len: u64) -> bool
+    requires len < SECRET_SIZE_MIN {
+    let out: [u8; 136] = [0; 136]
+    try {
+        generate_secret_into(custom_seed, mut out[0..len])?
+        false
+    } catch {
+        Error.SecretTooShort { len: got_len, min } => got_len == len && min == SECRET_SIZE_MIN,
+    }
+}
+
+priv fn check_be_slice_malformed(bytes: [u8]) -> bool {
+    try {
+        let _ = Digest128.from_be_slice(bytes)?
+        false
+    } catch {
+        std.Malformed { at } => at == bytes.len(),
+    }
+}
+
+priv fn check_le_slice_malformed(bytes: [u8]) -> bool {
+    try {
+        let _ = Digest128.from_le_slice(bytes)?
+        false
+    } catch {
+        std.Malformed { at } => at == bytes.len(),
+    }
+}
+
+priv fn check_hex_malformed(s: str) -> bool {
+    try {
+        let _ = Digest128.from_hex(s)?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+}
+
+priv fn check_hex_malformed_at(s: str, expected_at: u64) -> bool {
+    try {
+        let _ = Digest128.from_hex(s)?
+        false
+    } catch {
+        std.Malformed { at } => at == expected_at,
+    }
+}
+
+test "sanity_buffer matches official xxHash generator bytes" {
+    let buf = sanity_buffer(32)
+    let src = buf.view_of()
+    assert src.len() == 32
+    let first16: [u8; 16] = [
+        0x00, 0x52, 0x92, 0x9B, 0xB7, 0x32, 0xA3, 0x24,
+        0x2D, 0x00, 0xAF, 0x95, 0x0E, 0xEC, 0xB8, 0x93,
+    ]
+    let next16: [u8; 16] = [
+        0xE3, 0xDF, 0xEF, 0x93, 0xAA, 0xD6, 0xCD, 0x2A,
+        0x53, 0x8B, 0x5C, 0x3F, 0x54, 0x5A, 0x6F, 0xD5,
+    ]
+    let secret16: [u8; 16] = [
+        0x24, 0x2D, 0x00, 0xAF, 0x95, 0x0E, 0xEC, 0xB8,
+        0x93, 0xE3, 0xDF, 0xEF, 0x93, 0xAA, 0xD6, 0xCD,
+    ]
+    assert std.bytes.eq(src[0..16], first16)
+    assert std.bytes.eq(src[16..32], next16)
+    assert std.bytes.eq(src[7..23], secret16)
+}
+
+test "unseeded XXH3-64 and XXH3-128 match official short and mid vectors" {
+    let buf = sanity_buffer(240)
+    let src = buf.view_of()
+    assert_unseeded(src, 0, 0x2D06_8005_38D3_94C2, 0x6001_C324_468D_497F, 0x99AA_06D3_0147_98D8, "99aa06d3014798d86001c324468d497f")
+    assert_unseeded(src, 1, 0xC44B_DFF4_074E_ECDB, 0xC44B_DFF4_074E_ECDB, 0xA6CD_5E93_9200_0F6A, "a6cd5e9392000f6ac44bdff4074eecdb")
+    assert_unseeded(src, 2, 0x7A99_7804_4CB8_A8BB, 0x7A99_7804_4CB8_A8BB, 0x7675_0C3C_7BF9_5668, "76750c3c7bf956687a9978044cb8a8bb")
+    assert_unseeded(src, 3, 0x5424_7382_A8D6_B94D, 0x5424_7382_A8D6_B94D, 0x20EF_C49F_F024_22EA, "20efc49ff02422ea54247382a8d6b94d")
+    assert_unseeded(src, 4, 0xE5DC_74BC_5184_8A51, 0x2E7D_8D68_76A3_9FE9, 0x970D_585A_C632_BF8E, "970d585ac632bf8e2e7d8d6876a39fe9")
+    assert_unseeded(src, 5, 0xE424_3F00_7203_06BB, 0x057C_7ED2_C01F_A1D1, 0x62ED_5876_8760_6B4E, "62ed587687606b4e057c7ed2c01fa1d1")
+    assert_unseeded(src, 6, 0x27B5_6A84_CD2D_7325, 0x3E70_39BD_DA43_CFC6, 0x082A_FE0B_8162_D12A, "082afe0b8162d12a3e7039bdda43cfc6")
+    assert_unseeded(src, 7, 0x9941_E000_7F55_5E50, 0x081C_22DD_284A_2F0A, 0xDD9B_6039_F79E_C416, "dd9b6039f79ec416081c22dd284a2f0a")
+    assert_unseeded(src, 8, 0x24CC_C9AC_AA9F_65E4, 0x64C6_9CAB_4BB2_1DC5, 0x47A7_F080_D82B_B456, "47a7f080d82bb45664c69cab4bb21dc5")
+    assert_unseeded(src, 9, 0x14D5_001C_15DD_3F2B, 0xED7C_CBC5_01EB_7501, 0x564E_F607_8950_D457, "564ef6078950d457ed7ccbc501eb7501")
+    assert_unseeded(src, 10, 0x1C11_7F23_3FBC_3C14, 0x7A16_D0A9_93B9_29B1, 0xC6F7_9596_1D7A_1955, "c6f795961d7a19557a16d0a993b929b1")
+    assert_unseeded(src, 14, 0x1AC0_BBDA_2B9F_CF03, 0x352B_8079_7CDA_6247, 0xB262_3398_AA0B_DA1E, "b2623398aa0bda1e352b80797cda6247")
+    assert_unseeded(src, 15, 0x4555_6D4D_6E17_98BC, 0x9589_55DF_1889_E6BC, 0xC402_609E_57EE_5772, "c402609e57ee5772958955df1889e6bc")
+    assert_unseeded(src, 16, 0x981B_17D3_6C74_98C9, 0x5629_8025_8A99_8629, 0xC68C_368E_CF8A_9C05, "c68c368ecf8a9c05562980258a998629")
+    assert_unseeded(src, 17, 0x796F_5ACD_3A60_F862, 0xABBC_12D1_1973_D7DB, 0x955F_A786_43ED_3669, "955fa78643ed3669abbc12d11973d7db")
+    assert_unseeded(src, 31, 0x5D51_6692_CA76_4C50, 0xEC83_65E7_4DC0_0653, 0x3010_48A7_AB47_6D21, "301048a7ab476d21ec8365e74dc00653")
+    assert_unseeded(src, 32, 0x9FEA_DDBD_BF57_EED3, 0x2784_10A1_7595_E3F9, 0x98FC_6458_710D_C2E8, "98fc6458710dc2e8278410a17595e3f9")
+    assert_unseeded(src, 33, 0xABFB_2D08_1B40_0A10, 0xE593_BC4E_5914_C9D1, 0x3103_C192_CEAA_2DED, "3103c192ceaa2dede593bc4e5914c9d1")
+    assert_unseeded(src, 63, 0x83D7_4A75_F2C2_577A, 0x5E4C_B79E_9A81_21D9, 0x7FC0_AE04_A6D2_BB0B, "7fc0ae04a6d2bb0b5e4cb79e9a8121d9")
+    assert_unseeded(src, 64, 0x9CB4_8487_720E_C49D, 0xEFDB_6A44_6907_21A9, 0x6D90_E81A_9B0F_D622, "6d90e81a9b0fd622efdb6a44690721a9")
+    assert_unseeded(src, 65, 0xFD81_AAC4_BEBC_3883, 0xFE2F_650F_A500_EC6E, 0x6C07_4D65_E54D_B85A, "6c074d65e54db85afe2f650fa500ec6e")
+    assert_unseeded(src, 95, 0xC0DD_460B_4811_6CDA, 0xADC0_0150_0F36_EFC7, 0xA756_5462_F45E_97B8, "a7565462f45e97b8adc001500f36efc7")
+    assert_unseeded(src, 96, 0x935A_769A_7F94_776F, 0xE932_4473_EA9A_FEBE, 0xD9D0_B885_F56C_93F1, "d9d0b885f56c93f1e9324473ea9afebe")
+    assert_unseeded(src, 97, 0xCA4C_A268_FD3C_3A6C, 0x7C87_228A_E967_1BA7, 0x09DF_F37F_AA6B_284C, "09dff37faa6b284c7c87228ae9671ba7")
+    assert_unseeded(src, 127, 0x2408_ED71_323D_6096, 0x802A_565A_8A79_A999, 0xDCFA_E800_2712_DB1C, "dcfae8002712db1c802a565a8a79a999")
+    assert_unseeded(src, 128, 0xFCFF_2412_6754_D861, 0xEBB1_5E34_A7FB_5AB1, 0x3999_2220_E045_260A, "39992220e045260aebb15e34a7fb5ab1")
+    assert_unseeded(src, 129, 0x98F1_B0A6_79A2_CA29, 0x86C9_E3BC_8F0A_3B5C, 0x0381_5FC9_1F1B_30B6, "03815fc91f1b30b686c9e3bc8f0a3b5c")
+    assert_unseeded(src, 143, 0x7A78_1369_3F1F_4EDB, 0xF78F_1BA6_D125_F4CA, 0x50F5_1D76_20BC_4CCD, "50f51d7620bc4ccdf78f1ba6d125f4ca")
+    assert_unseeded(src, 159, 0x7CB3_2A6E_CDEB_AF1C, 0x996E_D465_36CC_0EF5, 0x3756_2EA4_AC14_C650, "37562ea4ac14c650996ed46536cc0ef5")
+    assert_unseeded(src, 160, 0x9D03_A319_ED4C_BD2B, 0x7371_26C8_D7C0_9CEE, 0xBA5D_2189_64B6_22AD, "ba5d218964b622ad737126c8d7c09cee")
+    assert_unseeded(src, 161, 0x7F8A_89C6_BE63_F006, 0x524B_F4F0_0D88_2C4E, 0x5862_1E54_439E_E75C, "58621e54439ee75c524bf4f00d882c4e")
+    assert_unseeded(src, 191, 0x759F_FC8F_F8FB_94BD, 0xC433_3111_AB47_A522, 0xAA39_4FFE_B176_11EB, "aa394ffeb17611ebc4333111ab47a522")
+    assert_unseeded(src, 192, 0xAF9F_58E7_8B8D_3587, 0x0679_E7F6_25E3_89D9, 0x0649_34DB_4070_6C3D, "064934db40706c3d0679e7f625e389d9")
+    assert_unseeded(src, 223, 0x6E49_5316_B983_036E, 0x99A2_091F_BEC0_6CFA, 0x3F24_9A47_3E72_2801, "3f249a473e72280199a2091fbec06cfa")
+    assert_unseeded(src, 224, 0x3F32_50C7_E92C_871A, 0x8B5B_0074_A7EB_57DA, 0xF20D_710D_DBFB_CAB1, "f20d710ddbfbcab18b5b0074a7eb57da")
+    assert_unseeded(src, 239, 0x16CE_2B9D_3B28_805D, 0xF895_E8B8_60B8_A593, 0xE59F_C655_4B50_08BC, "e59fc6554b5008bcf895e8b860b8a593")
+    assert_unseeded(src, 240, 0x81C3_C2B6_7F56_8CCF, 0x5C9A_AE94_C8EB_E5A0, 0xAA42_02DA_A276_9DC8, "aa4202daa2769dc85c9aae94c8ebe5a0")
+}
+
+test "unseeded XXH3-64 and XXH3-128 match official long vectors" {
+    let buf = sanity_buffer(8192)
+    let src = buf.view_of()
+    assert_unseeded(src, 241, 0xC5A6_39EC_D203_0E5E, 0xC5A6_39EC_D203_0E5E, 0x99A8_0ECF_0ECF_C647, "99a80ecf0ecfc647c5a639ecd2030e5e")
+    assert_unseeded(src, 243, 0xE988_DAEF_24A3_3188, 0xE988_DAEF_24A3_3188, 0xFE0D_5256_29DE_D0AB, "fe0d525629ded0abe988daef24a33188")
+    assert_unseeded(src, 255, 0xE98F_979F_4ED8_A197, 0xE98F_979F_4ED8_A197, 0x9613_75C8_7E09_EFBC, "961375c87e09efbce98f979f4ed8a197")
+    assert_unseeded(src, 256, 0x55DE_574A_D89D_0AC5, 0x55DE_574A_D89D_0AC5, 0x8B1C_6609_1423_D288, "8b1c66091423d28855de574ad89d0ac5")
+    assert_unseeded(src, 257, 0xB17F_D5A8_AE75_BB0B, 0xB17F_D5A8_AE75_BB0B, 0xF15F_EE7F_9F45_7599, "f15fee7f9f457599b17fd5a8ae75bb0b")
+    assert_unseeded(src, 512, 0x617E_4959_9013_CB6B, 0x617E_4959_9013_CB6B, 0x18D2_D110_DCC9_BCA1, "18d2d110dcc9bca1617e49599013cb6b")
+    assert_unseeded(src, 575, 0xB00B_EEA0_9D51_8435, 0xB00B_EEA0_9D51_8435, 0x79D4_D748_A4A8_17F8, "79d4d748a4a817f8b00beea09d518435")
+    assert_unseeded(src, 576, 0x9C87_5962_CB39_ACF8, 0x9C87_5962_CB39_ACF8, 0xD572_F630_2C1D_6B21, "d572f6302c1d6b219c875962cb39acf8")
+    assert_unseeded(src, 577, 0x5807_930E_9516_B291, 0x5807_930E_9516_B291, 0x5B6B_9C0D_208B_AF6D, "5b6b9c0d208baf6d5807930e9516b291")
+    assert_unseeded(src, 1023, 0x87A8_F7B2_F2E2_2496, 0x87A8_F7B2_F2E2_2496, 0xE808_3E4D_8321_4C3C, "e8083e4d83214c3c87a8f7b2f2e22496")
+    assert_unseeded(src, 1024, 0xDD85_C9B5_C110_9C5C, 0xDD85_C9B5_C110_9C5C, 0x0D30_D240_71C6_4C57, "0d30d24071c64c57dd85c9b5c1109c5c")
+    assert_unseeded(src, 1025, 0xD870_C0FA_1321_1C6A, 0xD870_C0FA_1321_1C6A, 0xFD3E_E4FE_7F29_54C6, "fd3ee4fe7f2954c6d870c0fa13211c6a")
+    assert_unseeded(src, 2048, 0xDD59_E2C3_A5F0_38E0, 0xDD59_E2C3_A5F0_38E0, 0xF736_557F_D470_73A5, "f736557fd47073a5dd59e2c3a5f038e0")
+    assert_unseeded(src, 2243, 0xFDD9_7DDF_7A83_E7A9, 0xFDD9_7DDF_7A83_E7A9, 0x1353_0813_B1EE_C8C4, "13530813b1eec8c4fdd97ddf7a83e7a9")
+    assert_unseeded(src, 4096, 0xE912_0642_9D1F_48F9, 0xE912_0642_9D1F_48F9, 0xB9CF_AEA2_CA56_26A4, "b9cfaea2ca5626a4e91206429d1f48f9")
+    assert_unseeded(src, 8192, 0xD636_90A2_8889_A350, 0xD636_90A2_8889_A350, 0x8A3F_76FA_124F_DEFE, "8a3f76fa124fdefed63690a28889a350")
+}
+
+test "ASCII string literals auto-borrow and match reference vectors" {
+    let d0 = hash128("")
+    assert hash64("") == 0x2D06_8005_38D3_94C2
+    assert d0 == Digest128 { high: 0x99AA_06D3_0147_98D8, low: 0x6001_C324_468D_497F }
+    assert d0.to_hex() == "99aa06d3014798d86001c324468d497f"
+    assert "$d0" == "99aa06d3014798d86001c324468d497f"
+
+    let d1 = hash128("a")
+    assert hash64("a") == 0xE6C6_32B6_1E96_4E1F
+    assert d1 == Digest128 { high: 0xA96F_AF70_5AF1_6834, low: 0xE6C6_32B6_1E96_4E1F }
+    assert d1.to_hex() == "a96faf705af16834e6c632b61e964e1f"
+    assert "$d1" == "a96faf705af16834e6c632b61e964e1f"
+
+    let d3 = hash128("abc")
+    assert hash64("abc") == 0x78AF_5F94_892F_3950
+    assert d3 == Digest128 { high: 0x06B0_5AB6_733A_6185, low: 0x78AF_5F94_892F_3950 }
+    assert d3.to_hex() == "06b05ab6733a618578af5f94892f3950"
+    assert "$d3" == "06b05ab6733a618578af5f94892f3950"
+
+    let d11 = hash128("hello world")
+    assert hash64("hello world") == 0xD447_B1EA_40E6_988B
+    assert d11 == Digest128 { high: 0xDF8D_09E9_3F87_4900, low: 0xA99B_8775_CC15_B6C7 }
+    assert d11.to_hex() == "df8d09e93f874900a99b8775cc15b6c7"
+    assert "$d11" == "df8d09e93f874900a99b8775cc15b6c7"
+
+    let d43 = hash128("The quick brown fox jumps over the lazy dog")
+    assert hash64("The quick brown fox jumps over the lazy dog") == 0xCE7D_19A5_418F_B365
+    assert d43 == Digest128 { high: 0xDDD6_5020_5CA3_E7FA, low: 0x24A1_CC2E_3A8A_7651 }
+    assert d43.to_hex() == "ddd650205ca3e7fa24a1cc2e3a8a7651"
+    assert "$d43" == "ddd650205ca3e7fa24a1cc2e3a8a7651"
+}
+
+test "seeded XXH3-64 and XXH3-128 match vectors for zero, prime, and sequential seeds" {
+    let buf = sanity_buffer(2243)
+    let src = buf.view_of()
+
+    let zero_lens: [u64; 20] = [
+        0, 1, 3, 4, 8, 9, 14, 16, 17, 32,
+        64, 128, 129, 160, 224, 240, 241, 512, 1024, 2243,
+    ]
+    for n in zero_lens {
+        assert hash64_with_seed(src[0..n], 0) == hash64(src[0..n])
+        assert hash128_with_seed(src[0..n], 0) == hash128(src[0..n])
+    }
+
+    let s1: u64 = 0x9E37_79B1_85EB_CA87
+    assert_seeded(src, s1, 0, 0x07F7_0F81_9703_314D, 0xF9EC_E103_6ECB_B2ED, 0x45EF_6DDC_7AFB_225A, "45ef6ddc7afb225af9ece1036ecbb2ed")
+    assert_seeded(src, s1, 1, 0x719A_E0FC_4EB5_DB08, 0x719A_E0FC_4EB5_DB08, 0xCDD5_FBBA_588C_5DA7, "cdd5fbba588c5da7719ae0fc4eb5db08")
+    assert_seeded(src, s1, 3, 0x79B1_7890_2E06_F9EA, 0x79B1_7890_2E06_F9EA, 0x1697_BD07_A8C6_722E, "1697bd07a8c6722e79b178902e06f9ea")
+    assert_seeded(src, s1, 4, 0xA72C_AEAF_D867_08D8, 0x7DF4_1E3E_445A_9AB8, 0x96B1_C88D_D7BF_C566, "96b1c88dd7bfc5667df41e3e445a9ab8")
+    assert_seeded(src, s1, 8, 0x7081_66C3_7166_6D48, 0x4FCA_D189_7162_0B87, 0x01F2_E2E3_C142_CE1C, "01f2e2e3c142ce1c4fcad18971620b87")
+    assert_seeded(src, s1, 9, 0xA942_72D3_9D74_BF9C, 0xF933_7145_EBFC_08AE, 0x8355_2522_C8B3_B419, "83552522c8b3b419f9337145ebfc08ae")
+    assert_seeded(src, s1, 14, 0xE022_F9CC_4195_5673, 0x7961_4535_3C48_B39E, 0x4C9D_649D_125D_99D1, "4c9d649d125d99d1796145353c48b39e")
+    assert_seeded(src, s1, 16, 0xAB18_B31E_864A_8F9B, 0xB14E_7F68_EC5B_9C59, 0x8840_43F4_19E8_7BB4, "884043f419e87bb4b14e7f68ec5b9c59")
+    assert_seeded(src, s1, 17, 0x1DB1_83D5_6021_BC10, 0x84F8_9950_19EF_8173, 0x1BAF_1F4B_F5FA_C5B6, "1baf1f4bf5fac5b684f8995019ef8173")
+    assert_seeded(src, s1, 32, 0xFDDE_C06F_194E_1220, 0x9793_3B05_F187_C60C, 0x2E00_71C6_6F35_C2ED, "2e0071c66f35c2ed97933b05f187c60c")
+    assert_seeded(src, s1, 64, 0x45CB_5244_3CEC_8CDC, 0x5CC7_71DE_63A2_A709, 0x43A0_D4AD_7294_3387, "43a0d4ad729433875cc771de63a2a709")
+    assert_seeded(src, s1, 128, 0xC25C_360E_0552_0A54, 0xCD19_203B_FB18_B3C7, 0xC9BB_EFB2_4A8E_CE01, "c9bbefb24a8ece01cd19203bfb18b3c7")
+    assert_seeded(src, s1, 129, 0x1F8E_8138_8DCD_A751, 0xC7EE_BAF6_CD6C_03F6, 0xADF4_4EF2_678D_0FA5, "adf44ef2678d0fa5c7eebaf6cd6c03f6")
+    assert_seeded(src, s1, 160, 0xC83A_ABAE_776D_DA93, 0x3DA2_A921_29BF_A9CA, 0xA2B4_BFE3_DA1C_5CE5, "a2b4bfe3da1c5ce53da2a92129bfa9ca")
+    assert_seeded(src, s1, 224, 0xE80B_647B_782C_2C03, 0x067D_F271_E199_048E, 0xFBEE_A75C_2CCB_ED92, "fbeea75c2ccbed92067df271e199048e")
+    assert_seeded(src, s1, 240, 0xCB41_3182_1B4A_068F, 0xE8D8_BFB4_7255_B465, 0x5905_3582_F632_CB8C, "59053582f632cb8ce8d8bfb47255b465")
+    assert_seeded(src, s1, 241, 0xE668_9B75_1E41_F75A, 0xE668_9B75_1E41_F75A, 0x486D_8F8F_34A7_4034, "486d8f8f34a74034e6689b751e41f75a")
+    assert_seeded(src, s1, 512, 0x7785_364B_CB40_71FD, 0x7785_364B_CB40_71FD, 0x45F1_24AF_0C3D_2DA0, "45f124af0c3d2da07785364bcb4071fd")
+    assert_seeded(src, s1, 1024, 0x61A8_B299_148C_E6C9, 0x61A8_B299_148C_E6C9, 0x8113_FBE7_2FC2_C3E3, "8113fbe72fc2c3e361a8b299148ce6c9")
+    assert_seeded(src, s1, 2243, 0x3725_2257_53F3_A640, 0x3725_2257_53F3_A640, 0xE07D_BC9F_3C0E_A123, "e07dbc9f3c0ea1233725225753f3a640")
+
+    let s2: u64 = 0x0123_4567_89AB_CDEF
+    assert_seeded(src, s2, 0, 0xCC1C_A35A_1B08_9C5C, 0xAAA2_87AF_24A9_BB3A, 0xA4CB_05DB_BF09_907A, "a4cb05dbbf09907aaaa287af24a9bb3a")
+    assert_seeded(src, s2, 1, 0xD5DD_6891_1C7F_195D, 0xD5DD_6891_1C7F_195D, 0xCFED_A148_0838_2AD3, "cfeda14808382ad3d5dd68911c7f195d")
+    assert_seeded(src, s2, 3, 0x261A_6CFD_EEA5_BBA4, 0x261A_6CFD_EEA5_BBA4, 0x1A0E_2545_E579_017E, "1a0e2545e579017e261a6cfdeea5bba4")
+    assert_seeded(src, s2, 4, 0xCB9E_35CE_5C15_A8CE, 0x98AF_17D6_AFAA_C765, 0x0B14_62E8_9916_BF2E, "0b1462e89916bf2e98af17d6afaac765")
+    assert_seeded(src, s2, 8, 0x1093_C2E4_C30E_EE1F, 0x1CC0_E3DB_ABEC_E008, 0xA5BA_7BF8_E28F_476B, "a5ba7bf8e28f476b1cc0e3dbabece008")
+    assert_seeded(src, s2, 9, 0xF13D_DECB_7067_5EC9, 0xC7B8_BADA_3336_8CB4, 0xCCD0_D351_44B1_7DCF, "ccd0d35144b17dcfc7b8bada33368cb4")
+    assert_seeded(src, s2, 14, 0xD0E1_091A_88F5_0E24, 0x44D0_0BEA_BBA4_F90B, 0x73C5_9542_10C3_EB4F, "73c5954210c3eb4f44d00beabba4f90b")
+    assert_seeded(src, s2, 16, 0x9A5C_F972_681F_64E7, 0x0478_71C4_2948_0B03, 0xB4BE_3367_F10D_54A4, "b4be3367f10d54a4047871c429480b03")
+    assert_seeded(src, s2, 17, 0x546E_34CF_8D73_830F, 0xD78B_687E_EB1F_CFD1, 0xEFF4_F07E_0715_8443, "eff4f07e07158443d78b687eeb1fcfd1")
+    assert_seeded(src, s2, 32, 0xC50A_FF7E_9F11_CBC1, 0xA5BC_ABFC_8105_9C0F, 0xA56D_34F1_F1B2_7BAF, "a56d34f1f1b27bafa5bcabfc81059c0f")
+    assert_seeded(src, s2, 64, 0xA58F_C821_24F1_B5D9, 0x4FE4_353B_7EE6_9828, 0xC117_C977_7B8C_23FF, "c117c9777b8c23ff4fe4353b7ee69828")
+    assert_seeded(src, s2, 128, 0x5C93_FEF5_3013_60BC, 0x3B15_06DE_53D6_CA7F, 0x5997_35D0_F03F_6280, "599735d0f03f62803b1506de53d6ca7f")
+    assert_seeded(src, s2, 129, 0x028E_1AF1_62B1_D2A9, 0x7942_6BC2_6286_5F35, 0xCF04_10CF_F7E8_FA5C, "cf0410cff7e8fa5c79426bc262865f35")
+    assert_seeded(src, s2, 160, 0x30F2_A67B_83EF_3DE1, 0x72F6_E774_6F08_95A5, 0xAB46_C186_D5D8_063C, "ab46c186d5d8063c72f6e7746f0895a5")
+    assert_seeded(src, s2, 224, 0x01AB_044B_EEE6_095C, 0x6FEC_C526_0677_423A, 0x635C_C337_D0A0_914C, "635cc337d0a0914c6fecc5260677423a")
+    assert_seeded(src, s2, 240, 0xFF9A_5EA1_F3E3_36C1, 0x17E5_D3FD_224D_101A, 0xB3C6_B784_CAAD_4484, "b3c6b784caad448417e5d3fd224d101a")
+    assert_seeded(src, s2, 241, 0x39D4_913D_191D_5F3D, 0x39D4_913D_191D_5F3D, 0x1D2D_D6F6_B860_4FF4, "1d2dd6f6b8604ff439d4913d191d5f3d")
+    assert_seeded(src, s2, 512, 0xA011_729E_37C7_0601, 0xA011_729E_37C7_0601, 0xAE9A_5C73_9228_3F5E, "ae9a5c7392283f5ea011729e37c70601")
+    assert_seeded(src, s2, 1024, 0x409D_0F88_06FD_35EB, 0x409D_0F88_06FD_35EB, 0x99A7_551E_911C_27A9, "99a7551e911c27a9409d0f8806fd35eb")
+    assert_seeded(src, s2, 2243, 0x8602_4A2F_74FD_DF12, 0x8602_4A2F_74FD_DF12, 0x6DD7_CC90_3B27_CF80, "6dd7cc903b27cf8086024a2f74fddf12")
+}
+
+test "seeded XXH3-64 and XXH3-128 match vectors for max and sanity prime seeds" {
+    let buf = sanity_buffer(2243)
+    let src = buf.view_of()
+
+    let s3 = std.u64.MAX
+    assert_seeded(src, s3, 0, 0x4C09_3276_AE47_A555, 0x2D10_110A_247D_19DD, 0x5334_EC22_748B_5FCD, "5334ec22748b5fcd2d10110a247d19dd")
+    assert_seeded(src, s3, 1, 0x77B2_DF5F_F42A_AB88, 0x77B2_DF5F_F42A_AB88, 0x4084_B473_DCC2_9B59, "4084b473dcc29b5977b2df5ff42aab88")
+    assert_seeded(src, s3, 3, 0x7E33_E09C_7E77_55A2, 0x7E33_E09C_7E77_55A2, 0x11CC_7A3E_E5D7_5753, "11cc7a3ee5d757537e33e09c7e7755a2")
+    assert_seeded(src, s3, 4, 0x51F6_826B_893B_60FD, 0xBE50_4C39_00E7_E897, 0x2F25_2039_84ED_61B9, "2f25203984ed61b9be504c3900e7e897")
+    assert_seeded(src, s3, 8, 0xDE4A_4A72_27FF_7BC6, 0x2EA0_F2ED_59B3_BE31, 0xC32A_9513_19A3_8122, "c32a951319a381222ea0f2ed59b3be31")
+    assert_seeded(src, s3, 9, 0xAB43_A9D7_B9BF_77A3, 0xEE14_A984_1E94_EF22, 0x5FA5_AD69_1E32_DE86, "5fa5ad691e32de86ee14a9841e94ef22")
+    assert_seeded(src, s3, 14, 0x21BE_8430_FE1B_A089, 0xDEC2_148E_A7D0_E27E, 0x4333_5D90_E544_2ED5, "43335d90e5442ed5dec2148ea7d0e27e")
+    assert_seeded(src, s3, 16, 0xD0C2_5685_3EE7_44CA, 0x5180_1D8F_3BED_3E6B, 0x03D1_031C_3DD8_E169, "03d1031c3dd8e16951801d8f3bed3e6b")
+    assert_seeded(src, s3, 17, 0x4F9D_A46A_A933_C8C8, 0x9197_7A58_8483_37D4, 0xABC6_BF2E_914A_9EFA, "abc6bf2e914a9efa91977a58848337d4")
+    assert_seeded(src, s3, 32, 0xC939_532E_8593_9CB1, 0x2F82_1C35_0258_FCA2, 0x4A7A_31ED_55AD_9D3E, "4a7a31ed55ad9d3e2f821c350258fca2")
+    assert_seeded(src, s3, 64, 0xA1DC_D5B6_3DA4_FB79, 0x8E87_28BB_85A7_74D3, 0xDFA9_95F1_A77B_7677, "dfa995f1a77b76778e8728bb85a774d3")
+    assert_seeded(src, s3, 128, 0xFBF5_7F65_C177_3FBF, 0x360D_B7DC_5F33_C786, 0x75B6_B6BF_A590_9957, "75b6b6bfa5909957360db7dc5f33c786")
+    assert_seeded(src, s3, 129, 0x1C8B_C3FB_4257_6DF9, 0x1872_D0FE_0907_7910, 0xE40E_2E80_F029_5519, "e40e2e80f02955191872d0fe09077910")
+    assert_seeded(src, s3, 160, 0x741F_078F_D761_F15E, 0x9AF6_2662_7C5E_7DA0, 0xCCA3_F0B2_18B4_EB75, "cca3f0b218b4eb759af626627c5e7da0")
+    assert_seeded(src, s3, 224, 0xBBD0_4BC2_3D8D_DFA3, 0x5CBD_8F3C_B604_453A, 0x86EB_5590_5549_DD9B, "86eb55905549dd9b5cbd8f3cb604453a")
+    assert_seeded(src, s3, 240, 0x5687_13AA_176E_1657, 0x47C6_8227_992A_C8FE, 0xAD73_06E2_D865_1215, "ad7306e2d865121547c68227992ac8fe")
+    assert_seeded(src, s3, 241, 0x9926_B3F9_D1EC_2050, 0x9926_B3F9_D1EC_2050, 0xABC7_EBA1_C0CF_9763, "abc7eba1c0cf97639926b3f9d1ec2050")
+    assert_seeded(src, s3, 512, 0x74E2_86ED_8CC5_EE38, 0x74E2_86ED_8CC5_EE38, 0x17F5_A40B_AB01_1A24, "17f5a40bab011a2474e286ed8cc5ee38")
+    assert_seeded(src, s3, 1024, 0xF6CA_4F01_56D3_5DE7, 0xF6CA_4F01_56D3_5DE7, 0x26A1_EEA2_455B_4E6D, "26a1eea2455b4e6df6ca4f0156d35de7")
+    assert_seeded(src, s3, 2243, 0xBF67_86BD_AD9B_E4DC, 0xBF67_86BD_AD9B_E4DC, 0x0C5C_570D_1784_4030, "0c5c570d17844030bf6786bdad9be4dc")
+
+    let s4: u64 = 0x9E37_79B1_85EB_CA8D
+    assert_seeded(src, s4, 0, 0xA8A6_B918_B2F0_364A, 0xA986_DFC5_D760_5BFE, 0x00FE_AA73_2A3C_E25E, "00feaa732a3ce25ea986dfc5d7605bfe")
+    assert_seeded(src, s4, 1, 0x032B_E332_DD76_6EF8, 0x032B_E332_DD76_6EF8, 0x20E4_9ABC_C53B_3842, "20e49abcc53b3842032be332dd766ef8")
+    assert_seeded(src, s4, 3, 0x634B_8990_B497_6373, 0x634B_8990_B497_6373, 0x1C7E_CF6A_308C_F00E, "1c7ecf6a308cf00e634b8990b4976373")
+    assert_seeded(src, s4, 4, 0xAA2E_7ECC_B0C8_F747, 0xBFAF_51F1_E67E_0B0F, 0x3D53_E5DF_D837_D927, "3d53e5dfd837d927bfaf51f1e67e0b0f")
+    assert_seeded(src, s4, 8, 0x8F97_3410_999B_8F6B, 0x7B29_471D_C729_B5FF, 0xF50C_EC14_5BCD_5C5A, "f50cec145bcd5c5a7b29471dc729b5ff")
+    assert_seeded(src, s4, 9, 0xB3AE_7333_D901_3F60, 0xAEF5_DFC0_AC9F_9044, 0x6B38_0B43_FFA6_1042, "6b380b43ffa61042aef5dfc0ac9f9044")
+    assert_seeded(src, s4, 14, 0xA7F6_8521_581B_173F, 0x0194_C994_1B36_FDAA, 0xD335_DBFE_B5CF_4521, "d335dbfeb5cf45210194c9941b36fdaa")
+    assert_seeded(src, s4, 16, 0x663F_2933_3B4D_B6B1, 0x0346_D13A_7A54_98C7, 0x6FFC_B80C_D330_85C8, "6ffcb80cd33085c80346d13a7a5498c7")
+    assert_seeded(src, s4, 17, 0xF3EC_5067_F430_6DB3, 0x980A_1411_9985_A7DF, 0xD776_8121_9E46_4828, "d77681219e464828980a14119985a7df")
+    assert_seeded(src, s4, 32, 0x2199_FAB1_5348_93D9, 0x0054_E826_31CE_F166, 0xCC58_7E4F_CDB8_6BC5, "cc587e4fcdb86bc50054e82631cef166")
+    assert_seeded(src, s4, 64, 0x4FE8_895D_B9B8_C077, 0x9405_BA2A_FFA9_5CEB, 0x37B7_3896_8D40_BDA5, "37b738968d40bda59405ba2affa95ceb")
+    assert_seeded(src, s4, 128, 0x73FD_E752_8064_6649, 0x8394_F5C5_1F1D_8246, 0xA0F7_CCB6_8EE0_2ADD, "a0f7ccb68ee02add8394f5c51f1d8246")
+    assert_seeded(src, s4, 129, 0x21FF_FDBC_A099_C844, 0xD4AA_E26F_CEC7_DC03, 0xAD55_9266_067C_0BF3, "ad559266067c0bf3d4aae26fcec7dc03")
+    assert_seeded(src, s4, 160, 0x3825_C75F_FE70_FDE0, 0x46A4_A3F6_7CCD_556E, 0xC6B7_ABC2_6DEF_52AC, "c6b7abc26def52ac46a4a3f67ccd556e")
+    assert_seeded(src, s4, 224, 0x1702_3A9A_6F11_56DB, 0x7083_5854_BE62_CB58, 0x04AC_8278_BF6B_B7BC, "04ac8278bf6bb7bc70835854be62cb58")
+    assert_seeded(src, s4, 240, 0xCC0F_58C2_7EF3_D8EE, 0x604E_98DB_085C_1864, 0x29D2_133D_6EA5_8C5B, "29d2133d6ea58c5b604e98db085c1864")
+    assert_seeded(src, s4, 241, 0xDDA9_B0A1_61D4_829A, 0xDDA9_B0A1_61D4_829A, 0xEC64_AFAE_6A13_7582, "ec64afae6a137582dda9b0a161d4829a")
+    assert_seeded(src, s4, 512, 0x3CE4_57DE_14C2_7708, 0x3CE4_57DE_14C2_7708, 0x925D_06B8_EC5B_8040, "925d06b8ec5b80403ce457de14c27708")
+    assert_seeded(src, s4, 1024, 0xEF36_8A8A_2EBA_BAEF, 0xEF36_8A8A_2EBA_BAEF, 0x1760_0EFE_2B49_3A18, "17600efe2b493a18ef368a8a2ebabaef")
+    assert_seeded(src, s4, 2243, 0xA211_5D49_B672_9AED, 0xA211_5D49_B672_9AED, 0x858A_CCB0_8C10_0F0C, "858accb08c100f0ca2115d49b6729aed")
+
+    let s5: u64 = 0x0000_0000_9E37_79B1
+    assert_seeded(src, s5, 0, 0xF702_CA38_14DE_2125, 0x5444_F786_9C67_1AB0, 0x9222_0AE5_5E14_AB50, "92220ae55e14ab505444f7869c671ab0")
+    assert_seeded(src, s5, 1, 0xB53D_5557_E7F7_6F8D, 0xB53D_5557_E7F7_6F8D, 0x89B9_9554_BA22_467C, "89b99554ba22467cb53d5557e7f76f8d")
+    assert_seeded(src, s5, 3, 0xF173_D14D_AD53_A5DC, 0xF173_D14D_AD53_A5DC, 0x48F8_2C2F_E0AB_D468, "48f82c2fe0abd468f173d14dad53a5dc")
+    assert_seeded(src, s5, 4, 0x6977_C7C3_AD94_21B9, 0xEF78_D5C4_89CF_E10B, 0x7170_492A_2AA0_8992, "7170492a2aa08992ef78d5c489cfe10b")
+    assert_seeded(src, s5, 8, 0x3600_73B0_548D_BD24, 0x5F46_2F3D_E2E8_B940, 0xF959_0132_3265_5FF1, "f959013232655ff15f462f3de2e8b940")
+    assert_seeded(src, s5, 9, 0xCE39_4E48_812A_A7E3, 0x07DE_00B4_5EEE_033A, 0x75FB_6D1B_D353_B45C, "75fb6d1bd353b45c07de00b45eee033a")
+    assert_seeded(src, s5, 14, 0xCE92_AA80_6B1B_4E19, 0x50A2_9C20_D777_93F9, 0x2693_07BC_F6EF_20AD, "269307bcf6ef20ad50a29c20d77793f9")
+    assert_seeded(src, s5, 16, 0xB40F_1F6C_DB15_69CC, 0xB07E_EEAB_4C56_392B, 0x3767_C90D_0CDB_B93D, "3767c90d0cdbb93db07eeeab4c56392b")
+    assert_seeded(src, s5, 17, 0xAF8C_B0BC_2C23_0DAF, 0x3CC9_FF6C_AE79_ACCB, 0x99E7_C628_E75D_6431, "99e7c628e75d64313cc9ff6cae79accb")
+    assert_seeded(src, s5, 32, 0x04FE_6AA5_59EE_0C7E, 0x3589_C5CD_99CD_6267, 0x326D_21E5_BCD3_95DE, "326d21e5bcd395de3589c5cd99cd6267")
+    assert_seeded(src, s5, 64, 0xEC06_A164_8C27_E203, 0x592B_9762_BBEB_CEBB, 0x5F29_E4ED_BA49_A7AE, "5f29e4edba49a7ae592b9762bbebcebb")
+    assert_seeded(src, s5, 128, 0xA3CA_6044_7DE9_81D1, 0x1453_8199_41D9_3C1D, 0x9880_1187_DF8D_614D, "98801187df8d614d1453819941d93c1d")
+    assert_seeded(src, s5, 129, 0xC861_FFC4_9C2B_F14F, 0xB37B_716F_66B4_0F02, 0xB7F7_349A_47B3_9E56, "b7f7349a47b39e56b37b716f66b40f02")
+    assert_seeded(src, s5, 160, 0x888A_EC5B_043E_E62E, 0x1D70_4868_FFB6_EE1B, 0xA9BB_BF66_74F8_D58B, "a9bbbf6674f8d58b1d704868ffb6ee1b")
+    assert_seeded(src, s5, 224, 0xD831_A002_BB54_3750, 0xCA6C_4F1C_4A1D_DEA8, 0x3327_579D_3D36_0418, "3327579d3d360418ca6c4f1c4a1ddea8")
+    assert_seeded(src, s5, 240, 0x5078_20EA_74B8_95B0, 0xCA19_087F_1D33_5DAE, 0xDA88_8104_BEAE_5AE0, "da888104beae5ae0ca19087f1d335dae")
+    assert_seeded(src, s5, 241, 0x5927_E363_7BAC_8149, 0x5927_E363_7BAC_8149, 0x4BF2_229C_3A8F_C3C3, "4bf2229c3a8fc3c35927e3637bac8149")
+    assert_seeded(src, s5, 512, 0x545F_610E_9F5A_78EC, 0x545F_610E_9F5A_78EC, 0x06EE_B0D5_6508_040F, "06eeb0d56508040f545f610e9f5a78ec")
+    assert_seeded(src, s5, 1024, 0xB8B9_5C07_CD4A_75FA, 0xB8B9_5C07_CD4A_75FA, 0x885B_0B4D_EBE3_D2FF, "885b0b4debe3d2ffb8b95c07cd4a75fa")
+    assert_seeded(src, s5, 2243, 0xEAE5_60C3_8D5F_AE45, 0xEAE5_60C3_8D5F_AE45, 0x4E55_BD3B_6D71_E41F, "4e55bd3b6d71e41feae560c38d5fae45")
+}
+
+test "custom secret XXH3-64 and XXH3-128 match official vectors across secret sizes" {
+    let buf = sanity_buffer(2243)
+    let src = buf.view_of()
+
+    let sec136 = src[7..143]
+    assert_secret_short_mid(src, sec136)?
+    assert_secret(src, sec136, 241, 0xCE4F_617E_74E2_747E, 0xCE4F_617E_74E2_747E, 0x3571_0269_535B_45D2, "35710269535b45d2ce4f617e74e2747e")?
+    assert_secret(src, sec136, 576, 0x9446_862E_224C_DBE0, 0x9446_862E_224C_DBE0, 0x3750_83F0_7FD8_DD6E, "375083f07fd8dd6e9446862e224cdbe0")?
+    assert_secret(src, sec136, 577, 0xE86E_DE03_FD93_D3D6, 0xE86E_DE03_FD93_D3D6, 0xF1AB_6776_BC40_E803, "f1ab6776bc40e803e86ede03fd93d3d6")?
+    assert_secret(src, sec136, 1024, 0x0115_DC01_EA1B_6AE7, 0x0115_DC01_EA1B_6AE7, 0x5E80_F997_531E_E575, "5e80f997531ee5750115dc01ea1b6ae7")?
+    assert_secret(src, sec136, 2243, 0x8330_49A7_AD64_50E2, 0x8330_49A7_AD64_50E2, 0x5A49_A829_5741_D651, "5a49a8295741d651833049a7ad6450e2")?
+
+    let sec137 = src[7..144]
+    assert_secret_short_mid(src, sec137)?
+    assert_secret(src, sec137, 241, 0x94AA_2AD3_D202_4C39, 0x94AA_2AD3_D202_4C39, 0x9FA5_FA13_3549_7DDC, "9fa5fa1335497ddc94aa2ad3d2024c39")?
+    assert_secret(src, sec137, 576, 0x603D_BDC3_5C21_25A6, 0x603D_BDC3_5C21_25A6, 0xC628_4F44_7412_9D5A, "c6284f4474129d5a603dbdc35c2125a6")?
+    assert_secret(src, sec137, 577, 0x5FDD_483D_27AC_B418, 0x5FDD_483D_27AC_B418, 0x2E4E_DF14_B057_5D56, "2e4edf14b0575d565fdd483d27acb418")?
+    assert_secret(src, sec137, 1024, 0xE058_CCD8_441F_586F, 0xE058_CCD8_441F_586F, 0xF746_D43D_0B28_1E40, "f746d43d0b281e40e058ccd8441f586f")?
+    assert_secret(src, sec137, 2243, 0x76AC_586E_FA0D_1B75, 0x76AC_586E_FA0D_1B75, 0xB5F9_D267_EB28_6153, "b5f9d267eb28615376ac586efa0d1b75")?
+
+    let sec147 = src[7..154]
+    assert_secret_short_mid(src, sec147)?
+    assert_secret(src, sec147, 241, 0x4548_0537_1DF9_8A91, 0x4548_0537_1DF9_8A91, 0x0ECD_E988_107F_17F2, "0ecde988107f17f2454805371df98a91")?
+    assert_secret(src, sec147, 576, 0xFE07_E9C6_C4A3_71CA, 0xFE07_E9C6_C4A3_71CA, 0x9A51_7CEA_778F_E047, "9a517cea778fe047fe07e9c6c4a371ca")?
+    assert_secret(src, sec147, 577, 0x8408_7F00_F175_E5DB, 0x8408_7F00_F175_E5DB, 0xBC59_1BEF_324E_C35A, "bc591bef324ec35a84087f00f175e5db")?
+    assert_secret(src, sec147, 1024, 0x3538_A2D1_EA74_10D0, 0x3538_A2D1_EA74_10D0, 0x7663_338D_0B32_666D, "7663338d0b32666d3538a2d1ea7410d0")?
+    assert_secret(src, sec147, 2243, 0x27BD_D19F_2D16_8989, 0x27BD_D19F_2D16_8989, 0x28DF_4435_469A_029F, "28df4435469a029f27bdd19f2d168989")?
+
+    let sec192 = src[7..199]
+    assert_secret_short_mid(src, sec192)?
+    assert_secret(src, sec192, 241, 0xE8DF_DD45_E8B4_13CB, 0xE8DF_DD45_E8B4_13CB, 0x948E_1BA6_4B2A_98D7, "948e1ba64b2a98d7e8dfdd45e8b413cb")?
+    assert_secret(src, sec192, 576, 0x0B6E_E938_1A90_74FB, 0x0B6E_E938_1A90_74FB, 0xC2F5_7BED_18E8_F541, "c2f57bed18e8f5410b6ee9381a9074fb")?
+    assert_secret(src, sec192, 577, 0x2216_5F41_80B7_1DF6, 0x2216_5F41_80B7_1DF6, 0x3D82_FE0F_F079_F302, "3d82fe0ff079f30222165f4180b71df6")?
+    assert_secret(src, sec192, 1024, 0x1F57_1CEE_C8C1_5259, 0x1F57_1CEE_C8C1_5259, 0x1530_A049_9618_B1D9, "1530a0499618b1d91f571ceec8c15259")?
+    assert_secret(src, sec192, 2243, 0xED63_7618_3617_C306, 0xED63_7618_3617_C306, 0xDA7A_4F81_8E80_7DDF, "da7a4f818e807ddfed6376183617c306")?
+
+    let sec193 = src[7..200]
+    assert_secret_short_mid(src, sec193)?
+    assert_secret(src, sec193, 241, 0x079D_BB03_A7C2_1005, 0x079D_BB03_A7C2_1005, 0x27E8_362C_701A_EBAB, "27e8362c701aebab079dbb03a7c21005")?
+    assert_secret(src, sec193, 576, 0x0F5A_3A70_72F0_32F0, 0x0F5A_3A70_72F0_32F0, 0x80B3_8B02_02AF_745D, "80b38b0202af745d0f5a3a7072f032f0")?
+    assert_secret(src, sec193, 577, 0x23F2_9806_5AA1_6D0E, 0x23F2_9806_5AA1_6D0E, 0x075C_980E_0E11_94D5, "075c980e0e1194d523f298065aa16d0e")?
+    assert_secret(src, sec193, 1024, 0xF803_6F18_3524_B6CC, 0xF803_6F18_3524_B6CC, 0xEA88_5907_B1CD_8D2C, "ea885907b1cd8d2cf8036f183524b6cc")?
+    assert_secret(src, sec193, 2243, 0xC181_A599_61CB_105C, 0xC181_A599_61CB_105C, 0xFB39_33A9_D37A_9403, "fb3933a9d37a9403c181a59961cb105c")?
+
+    let sec256 = src[7..263]
+    assert_secret_short_mid(src, sec256)?
+    assert_secret(src, sec256, 241, 0x8BA8_9517_ADBC_53C4, 0x8BA8_9517_ADBC_53C4, 0x2C21_9279_3172_C07D, "2c2192793172c07d8ba89517adbc53c4")?
+    assert_secret(src, sec256, 576, 0x5D30_B8A5_4D62_8394, 0x5D30_B8A5_4D62_8394, 0xD274_79F5_6340_BE48, "d27479f56340be485d30b8a54d628394")?
+    assert_secret(src, sec256, 577, 0xDAF2_182A_066E_CC6E, 0xDAF2_182A_066E_CC6E, 0xC1B0_7B90_E0BB_8923, "c1b07b90e0bb8923daf2182a066ecc6e")?
+    assert_secret(src, sec256, 1024, 0xDCA1_1165_EAC1_4533, 0xDCA1_1165_EAC1_4533, 0x39DA_4FD1_6626_5EF1, "39da4fd166265ef1dca11165eac14533")?
+    assert_secret(src, sec256, 2243, 0xE0DA_DC5F_1987_DE98, 0xE0DA_DC5F_1987_DE98, 0x0947_F01A_66AA_D783, "0947f01a66aad783e0dadc5f1987de98")?
+
+    let sec512 = src[7..519]
+    assert_secret_short_mid(src, sec512)?
+    assert_secret(src, sec512, 241, 0x01FA_94E2_2225_E321, 0x01FA_94E2_2225_E321, 0xA2C1_B0E2_1F39_BAB4, "a2c1b0e21f39bab401fa94e22225e321")?
+    assert_secret(src, sec512, 576, 0xC7CA_2652_C7F0_7A96, 0xC7CA_2652_C7F0_7A96, 0xBB59_9494_97F5_FC85, "bb59949497f5fc85c7ca2652c7f07a96")?
+    assert_secret(src, sec512, 577, 0xADB3_EED5_9715_F4C9, 0xADB3_EED5_9715_F4C9, 0x09E8_B82D_A504_AF43, "09e8b82da504af43adb3eed59715f4c9")?
+    assert_secret(src, sec512, 1024, 0x1319_B822_F456_5303, 0x1319_B822_F456_5303, 0x7C0D_DB7A_B182_E450, "7c0ddb7ab182e4501319b822f4565303")?
+    assert_secret(src, sec512, 2243, 0x94F9_A8C9_5078_EF53, 0x94F9_A8C9_5078_EF53, 0x49A7_CB0D_2ECE_8BAD, "49a7cb0d2ece8bad94f9a8c95078ef53")?
+}
+
+test "multi-block 10000-byte custom secrets match reference vectors across inline and heap sizes" {
+    let buf = sanity_buffer(10_000)
+    let src = buf.view_of()
+
+    // For a 512-byte secret, block_len = 3584, so 10_000 bytes exercises
+    // 2 full blocks + scramble + partial final block + tail.
+    assert_secret(src, src[7..143], 10_000, 0x1622_7291_A40D_3BC0, 0x1622_7291_A40D_3BC0, 0x5DA3_891E_47AA_B6FC, "5da3891e47aab6fc16227291a40d3bc0")?
+    assert_secret(src, src[7..199], 10_000, 0xC6DB_A6F1_1A1A_2DF1, 0xC6DB_A6F1_1A1A_2DF1, 0x73F3_BA13_D110_667E, "73f3ba13d110667ec6dba6f11a1a2df1")?
+    assert_secret(src, src[7..263], 10_000, 0x4194_E26E_6BCA_A41A, 0x4194_E26E_6BCA_A41A, 0x1E10_0F77_C85D_C50E, "1e100f77c85dc50e4194e26e6bcaa41a")?
+    assert_secret(src, src[7..519], 10_000, 0x6F11_B14D_5C3C_2BE5, 0x6F11_B14D_5C3C_2BE5, 0x036B_E5EF_D027_D72E, "036be5efd027d72e6f11b14d5c3c2be5")?
+}
+
+test "short custom secrets fail with Error.SecretTooShort on all secret APIs" {
+    let buf = sanity_buffer(512)
+    let src = buf.view_of()
+    let short_lens: [u64; 3] = [0, 1, 135]
+    for slen in short_lens {
+        let bad_sec = src[0..slen]
+        assert check_short_secret_64("", bad_sec)
+        assert check_short_secret_64(src[0..64], bad_sec)
+        assert check_short_secret_64(src, bad_sec)
+        assert check_short_secret_128("", bad_sec)
+        assert check_short_secret_128(src[0..64], bad_sec)
+        assert check_short_secret_128(src, bad_sec)
+        assert check_short_secret_seed_64("", bad_sec, 0)
+        assert check_short_secret_seed_64("", bad_sec, 0x9E37_79B1_85EB_CA87)
+        assert check_short_secret_seed_64(src, bad_sec, 0x9E37_79B1_85EB_CA87)
+        assert check_short_secret_seed_128("", bad_sec, 0)
+        assert check_short_secret_seed_128("", bad_sec, 0x9E37_79B1_85EB_CA87)
+        assert check_short_secret_seed_128(src, bad_sec, 0x9E37_79B1_85EB_CA87)
+    }
+    assert check_short_gen_secret("seed", 0)
+    assert check_short_gen_secret("seed", 135)
+    assert check_short_gen_secret("", 0)
+    assert check_short_gen_secret("", 135)
+}
+
+/// Checks all 7 short/mid lengths (`0..=240`) for `with_secret_and_seed` at seed `0` and `seed_p`.
+priv fn assert_secret_and_seed_short_mid(src: [u8], sec: [u8], seed_p: u64)
+    needs { std.test.Asserts } fails { Error } requires src.len() >= 240 {
+    assert_secret_and_seed(src, sec, 0, 0, 0x2D06_8005_38D3_94C2, 0x6001_C324_468D_497F, 0x99AA_06D3_0147_98D8, "99aa06d3014798d86001c324468d497f")?
+    assert_secret_and_seed(src, sec, 0, 3, 0x5424_7382_A8D6_B94D, 0x5424_7382_A8D6_B94D, 0x20EF_C49F_F024_22EA, "20efc49ff02422ea54247382a8d6b94d")?
+    assert_secret_and_seed(src, sec, 0, 7, 0x9941_E000_7F55_5E50, 0x081C_22DD_284A_2F0A, 0xDD9B_6039_F79E_C416, "dd9b6039f79ec416081c22dd284a2f0a")?
+    assert_secret_and_seed(src, sec, 0, 14, 0x1AC0_BBDA_2B9F_CF03, 0x352B_8079_7CDA_6247, 0xB262_3398_AA0B_DA1E, "b2623398aa0bda1e352b80797cda6247")?
+    assert_secret_and_seed(src, sec, 0, 64, 0x9CB4_8487_720E_C49D, 0xEFDB_6A44_6907_21A9, 0x6D90_E81A_9B0F_D622, "6d90e81a9b0fd622efdb6a44690721a9")?
+    assert_secret_and_seed(src, sec, 0, 143, 0x7A78_1369_3F1F_4EDB, 0xF78F_1BA6_D125_F4CA, 0x50F5_1D76_20BC_4CCD, "50f51d7620bc4ccdf78f1ba6d125f4ca")?
+    assert_secret_and_seed(src, sec, 0, 240, 0x81C3_C2B6_7F56_8CCF, 0x5C9A_AE94_C8EB_E5A0, 0xAA42_02DA_A276_9DC8, "aa4202daa2769dc85c9aae94c8ebe5a0")?
+
+    assert_secret_and_seed(src, sec, seed_p, 0, 0x07F7_0F81_9703_314D, 0xF9EC_E103_6ECB_B2ED, 0x45EF_6DDC_7AFB_225A, "45ef6ddc7afb225af9ece1036ecbb2ed")?
+    assert_secret_and_seed(src, sec, seed_p, 3, 0x79B1_7890_2E06_F9EA, 0x79B1_7890_2E06_F9EA, 0x1697_BD07_A8C6_722E, "1697bd07a8c6722e79b178902e06f9ea")?
+    assert_secret_and_seed(src, sec, seed_p, 7, 0xCDE7_43C0_74FF_B3FF, 0x26E2_F83A_18AE_333E, 0xCE4E_F968_BBF8_FE8D, "ce4ef968bbf8fe8d26e2f83a18ae333e")?
+    assert_secret_and_seed(src, sec, seed_p, 14, 0xE022_F9CC_4195_5673, 0x7961_4535_3C48_B39E, 0x4C9D_649D_125D_99D1, "4c9d649d125d99d1796145353c48b39e")?
+    assert_secret_and_seed(src, sec, seed_p, 64, 0x45CB_5244_3CEC_8CDC, 0x5CC7_71DE_63A2_A709, 0x43A0_D4AD_7294_3387, "43a0d4ad729433875cc771de63a2a709")?
+    assert_secret_and_seed(src, sec, seed_p, 143, 0x584E_886A_3674_5568, 0xF3CA_3670_F44F_1855, 0xDB9A_CDB9_6EB3_3B06, "db9acdb96eb33b06f3ca3670f44f1855")?
+    assert_secret_and_seed(src, sec, seed_p, 240, 0xCB41_3182_1B4A_068F, 0xE8D8_BFB4_7255_B465, 0x5905_3582_F632_CB8C, "59053582f632cb8ce8d8bfb47255b465")?
+}
+
+test "with_secret_and_seed matches reference vectors and short-vs-long contract" {
+    let buf = sanity_buffer(2243)
+    let src = buf.view_of()
+    let seed_p: u64 = 0x9E37_79B1_85EB_CA87
+
+    let sec136 = src[7..143]
+    let sec192 = src[7..199]
+    let sec256 = src[7..263]
+
+    assert_secret_and_seed_short_mid(src, sec136, seed_p)?
+    assert_secret_and_seed_short_mid(src, sec192, seed_p)?
+    assert_secret_and_seed_short_mid(src, sec256, seed_p)?
+
+    let pair_seeds: [u64; 2] = [0, seed_p]
+    for seed in pair_seeds {
+        assert_secret_and_seed(src, sec136, seed, 241, 0xCE4F_617E_74E2_747E, 0xCE4F_617E_74E2_747E, 0x3571_0269_535B_45D2, "35710269535b45d2ce4f617e74e2747e")?
+        assert_secret_and_seed(src, sec136, seed, 1024, 0x0115_DC01_EA1B_6AE7, 0x0115_DC01_EA1B_6AE7, 0x5E80_F997_531E_E575, "5e80f997531ee5750115dc01ea1b6ae7")?
+        assert_secret_and_seed(src, sec136, seed, 2243, 0x8330_49A7_AD64_50E2, 0x8330_49A7_AD64_50E2, 0x5A49_A829_5741_D651, "5a49a8295741d651833049a7ad6450e2")?
+
+        assert_secret_and_seed(src, sec192, seed, 241, 0xE8DF_DD45_E8B4_13CB, 0xE8DF_DD45_E8B4_13CB, 0x948E_1BA6_4B2A_98D7, "948e1ba64b2a98d7e8dfdd45e8b413cb")?
+        assert_secret_and_seed(src, sec192, seed, 1024, 0x1F57_1CEE_C8C1_5259, 0x1F57_1CEE_C8C1_5259, 0x1530_A049_9618_B1D9, "1530a0499618b1d91f571ceec8c15259")?
+        assert_secret_and_seed(src, sec192, seed, 2243, 0xED63_7618_3617_C306, 0xED63_7618_3617_C306, 0xDA7A_4F81_8E80_7DDF, "da7a4f818e807ddfed6376183617c306")?
+
+        assert_secret_and_seed(src, sec256, seed, 241, 0x8BA8_9517_ADBC_53C4, 0x8BA8_9517_ADBC_53C4, 0x2C21_9279_3172_C07D, "2c2192793172c07d8ba89517adbc53c4")?
+        assert_secret_and_seed(src, sec256, seed, 1024, 0xDCA1_1165_EAC1_4533, 0xDCA1_1165_EAC1_4533, 0x39DA_4FD1_6626_5EF1, "39da4fd166265ef1dca11165eac14533")?
+        assert_secret_and_seed(src, sec256, seed, 2243, 0xE0DA_DC5F_1987_DE98, 0xE0DA_DC5F_1987_DE98, 0x0947_F01A_66AA_D783, "0947f01a66aad783e0dadc5f1987de98")?
+    }
+}
+
+test "generate_secret and generate_secret_into match official vectors" {
+    let empty_f16: [u8; 16] = [
+        0xE7, 0xED, 0x21, 0xBA, 0x56, 0xAD, 0x5A, 0x80,
+        0x25, 0x99, 0x01, 0x94, 0x7A, 0x13, 0xDF, 0x15,
+    ]
+    assert_generated_secret(
+        "",
+        136,
+        0xA2A8_D2C5_CE1A_DD39,
+        0xDE52_9F45_1255_09AC,
+        0x8A2F_2519_1224_7599,
+        "8a2f251912247599de529f45125509ac",
+        empty_f16,
+        [0x1B, 0x76, 0xB1, 0x5B, 0x31, 0x4D, 0xE2, 0x7E, 0xE2, 0xBF, 0x58, 0x30, 0xDA, 0x84, 0x9D, 0x1E],
+    )?
+    assert_generated_secret(
+        "",
+        192,
+        0x88E4_2C85_5665_30C4,
+        0x2612_D5F8_27C2_8D8D,
+        0x86F6_E832_DAE4_AED2,
+        "86f6e832dae4aed22612d5f827c28d8d",
+        empty_f16,
+        [0x92, 0x48, 0x87, 0x50, 0xCD, 0x13, 0x98, 0x2D, 0xF8, 0x93, 0xF7, 0xBA, 0x06, 0x07, 0x38, 0x77],
+    )?
+    assert_generated_secret(
+        "",
+        200,
+        0x0FC6_D4CA_17D4_0DA9,
+        0x5775_D208_21FB_9390,
+        0x3648_4E31_9428_18E5,
+        "36484e31942818e55775d20821fb9390",
+        empty_f16,
+        [0xC6, 0x06, 0x78, 0x22, 0xF8, 0x5B, 0x73, 0xE3, 0xB0, 0x84, 0x98, 0x8A, 0xCD, 0xF3, 0x3D, 0x63],
+    )?
+
+    let a_f16: [u8; 16] = [
+        0xF5, 0x62, 0xC4, 0x83, 0x99, 0x01, 0xEC, 0xB0,
+        0x51, 0xD8, 0xE2, 0xA1, 0x15, 0x8B, 0xB4, 0x48,
+    ]
+    assert_generated_secret(
+        "a",
+        136,
+        0x5386_608C_9060_F845,
+        0x9CB4_3357_7607_700E,
+        0x36BE_D9B6_3089_6108,
+        "36bed9b6308961089cb433577607700e",
+        a_f16,
+        [0x5D, 0x20, 0xF8, 0xD5, 0x4F, 0x02, 0x3F, 0x67, 0x55, 0x09, 0x90, 0x3B, 0x11, 0xCE, 0x0E, 0xC8],
+    )?
+    assert_generated_secret(
+        "a",
+        192,
+        0xEDB0_1F73_256E_EF8B,
+        0xF018_7E25_A4D4_2A7B,
+        0x921F_23C2_5BDC_D330,
+        "921f23c25bdcd330f0187e25a4d42a7b",
+        a_f16,
+        [0x7F, 0xC5, 0x1B, 0x64, 0xF4, 0x98, 0x79, 0x10, 0x13, 0xA2, 0x54, 0xA3, 0x37, 0xE9, 0xF3, 0xF9],
+    )?
+    assert_generated_secret(
+        "a",
+        200,
+        0x5F57_19F1_5F9E_1C08,
+        0xBD6B_4DCD_66B6_9A80,
+        0xA599_DB86_200D_3991,
+        "a599db86200d3991bd6b4dcd66b69a80",
+        a_f16,
+        [0x38, 0x84, 0x33, 0xE7, 0xF1, 0x74, 0x5A, 0xB6, 0x55, 0x09, 0x90, 0x3B, 0x11, 0xCE, 0x0E, 0xC8],
+    )?
+
+    let hello_f16: [u8; 16] = [
+        0x23, 0xC4, 0x29, 0x7B, 0xA1, 0x44, 0xAB, 0xCF,
+        0xFD, 0xBA, 0x1B, 0x46, 0xEF, 0x32, 0x74, 0x20,
+    ]
+    assert_generated_secret(
+        "hello blood xxh3",
+        136,
+        0x5D3D_55D3_2FD3_0E83,
+        0x3DC4_844B_1024_25D4,
+        0xD9EE_4284_D775_7559,
+        "d9ee4284d77575593dc4844b102425d4",
+        hello_f16,
+        [0x7D, 0x9B, 0x8E, 0x0E, 0x33, 0xB4, 0x99, 0xC7, 0xAC, 0x33, 0x04, 0xC7, 0x00, 0xC1, 0xF7, 0x79],
+    )?
+    assert_generated_secret(
+        "hello blood xxh3",
+        192,
+        0x65F7_9AE7_F057_31CA,
+        0x44B9_C0DD_D8D3_2380,
+        0x7BC7_6764_D0CC_4126,
+        "7bc76764d0cc412644b9c0ddd8d32380",
+        hello_f16,
+        [0x16, 0x26, 0x41, 0xC3, 0xCC, 0x09, 0xB7, 0x65, 0xD5, 0x06, 0x6A, 0xE8, 0xA3, 0x15, 0xF9, 0x69],
+    )?
+    assert_generated_secret(
+        "hello blood xxh3",
+        200,
+        0x4772_C8DA_0A72_D766,
+        0xC523_35B1_E996_32BA,
+        0xF9E5_0F15_7BAE_3FB3,
+        "f9e50f157bae3fb3c52335b1e99632ba",
+        hello_f16,
+        [0xB3, 0x9E, 0x1A, 0x6C, 0x87, 0x1B, 0x5C, 0xF2, 0xAC, 0x33, 0x04, 0xC7, 0x00, 0xC1, 0xF7, 0x79],
+    )?
+
+    let buf200 = sanity_buffer(200)
+    let seed200 = buf200.view_of()
+    let s200_f16: [u8; 16] = [
+        0xA2, 0x70, 0x4D, 0xAB, 0xA2, 0xCE, 0x34, 0x01,
+        0x39, 0x04, 0x73, 0xEB, 0x84, 0xCD, 0xC8, 0x65,
+    ]
+    assert_generated_secret(
+        seed200,
+        136,
+        0xBE65_99B5_1C70_E32A,
+        0x27AE_C417_62CC_3D56,
+        0x1389_BA49_A92A_8DC7,
+        "1389ba49a92a8dc727aec41762cc3d56",
+        s200_f16,
+        [0xC2, 0xFC, 0xD5, 0x84, 0x7D, 0x93, 0x74, 0xF4, 0xCA, 0xB0, 0xA8, 0xE4, 0x77, 0x25, 0x54, 0x75],
+    )?
+    assert_generated_secret(
+        seed200,
+        192,
+        0x5B1D_D326_4003_F594,
+        0xE9EC_A1E3_3ACD_5474,
+        0xE5F4_6734_5FBB_CEFC,
+        "e5f467345fbbcefce9eca1e33acd5474",
+        s200_f16,
+        [0x78, 0x9C, 0x8F, 0xFD, 0xF6, 0x9C, 0x20, 0xB3, 0xA2, 0x61, 0xC9, 0xCD, 0x69, 0x2C, 0xF4, 0xCE],
+    )?
+    assert_generated_secret(
+        seed200,
+        200,
+        0x1D2C_602A_8CED_6BAA,
+        0x6DD9_C8E7_8F7C_C73B,
+        0xAC12_B1BA_2D1C_204F,
+        "ac12b1ba2d1c204f6dd9c8e78f7cc73b",
+        s200_f16,
+        [0xC1, 0x8A, 0x3A, 0x71, 0x0A, 0xD7, 0x9D, 0xC2, 0xD4, 0x84, 0xA4, 0x56, 0xB9, 0x71, 0x2B, 0x51],
+    )?
+}
+
+test "generate_secret handles long seeds (> 240 bytes) and overwrites non-zero output buffers" {
+    let buf500 = sanity_buffer(500)
+    let seed500 = buf500.view_of()
+    let s500_f16: [u8; 16] = [
+        0x5B, 0x5A, 0x43, 0x73, 0x6C, 0x5E, 0x4C, 0x5D,
+        0x0A, 0x05, 0xA0, 0xA5, 0xD7, 0xE1, 0x45, 0x88,
+    ]
+    assert_generated_secret(
+        seed500,
+        136,
+        0x49EE_234A_B25D_7804,
+        0x4E80_B9D8_7F7F_7B8A,
+        0x13C1_EA45_4B78_A081,
+        "13c1ea454b78a0814e80b9d87f7f7b8a",
+        s500_f16,
+        [0x8D, 0x4B, 0x50, 0x12, 0x73, 0xDA, 0xB5, 0x67, 0x13, 0xB9, 0xF7, 0x78, 0x31, 0x0E, 0x92, 0x58],
+    )?
+    assert_generated_secret(
+        seed500,
+        137,
+        0x9409_5A4A_334D_A064,
+        0x2C5A_5F15_A6FF_97EE,
+        0xD120_82D1_C21D_B3F7,
+        "d12082d1c21db3f72c5a5f15a6ff97ee",
+        s500_f16,
+        [0x54, 0x7E, 0x1D, 0xA3, 0x9D, 0x2C, 0xBD, 0x1C, 0xD4, 0xC4, 0x55, 0x9C, 0xEF, 0xE4, 0x3B, 0x6B],
+    )?
+    assert_generated_secret(
+        seed500,
+        143,
+        0x0379_71D0_3A5A_85F4,
+        0x7246_0AD2_630B_FAE1,
+        0x73A0_7028_483F_DD13,
+        "73a07028483fdd1372460ad2630bfae1",
+        s500_f16,
+        [0x8D, 0xE9, 0x00, 0x72, 0x00, 0xA3, 0xE4, 0xD4, 0x72, 0x2C, 0x17, 0xF0, 0xE5, 0x75, 0x44, 0xF7],
+    )?
+    assert_generated_secret(
+        seed500,
+        192,
+        0x386F_FD9C_FF9F_7555,
+        0xAF9D_0074_95EB_8ED5,
+        0x22C2_6B6E_63F0_8650,
+        "22c26b6e63f08650af9d007495eb8ed5",
+        s500_f16,
+        [0x99, 0x8D, 0xED, 0x39, 0x0F, 0x8E, 0x1A, 0x96, 0xFE, 0xBC, 0x78, 0x16, 0x92, 0x33, 0x51, 0x0D],
+    )?
+    assert_generated_secret(
+        seed500,
+        193,
+        0x4150_BB04_5621_773A,
+        0x0CE4_1E12_3069_867A,
+        0x27F7_DDA1_BFBD_960D,
+        "27f7dda1bfbd960d0ce41e123069867a",
+        s500_f16,
+        [0x92, 0xC3, 0x36, 0xDF, 0xC9, 0x83, 0x4C, 0xF1, 0xD1, 0x4B, 0x3B, 0x3F, 0xD2, 0x27, 0x6E, 0x27],
+    )?
+    assert_generated_secret(
+        seed500,
+        257,
+        0xA523_8E3D_5D0E_0483,
+        0xA523_8E3D_5D0E_0483,
+        0x7515_C4FC_CD5E_FEB1,
+        "7515c4fccd5efeb1a5238e3d5d0e0483",
+        s500_f16,
+        [0x14, 0x02, 0xE8, 0x6F, 0x20, 0x09, 0x00, 0xBF, 0x1D, 0xD5, 0x9C, 0x8A, 0x92, 0xC6, 0xF2, 0x55],
+    )?
+
+    // Pre-filled non-zero output buffers must yield byte-identical results to zeroed buffers
+    // (no stale bytes leaking through `combine16` XORs).
+    let zero192: [u8; 192] = [0; 192]
+    let dirty192: [u8; 192] = [0xA5; 192]
+    generate_secret_into(seed500, mut zero192)?
+    generate_secret_into(seed500, mut dirty192)?
+    assert std.bytes.eq(dirty192, zero192)
+    assert std.bytes.eq(dirty192, generate_secret(seed500))
+
+    let zero192_empty: [u8; 192] = [0; 192]
+    let dirty192_empty: [u8; 192] = [0xA5; 192]
+    generate_secret_into("", mut zero192_empty)?
+    generate_secret_into("", mut dirty192_empty)?
+    assert std.bytes.eq(dirty192_empty, zero192_empty)
+    assert std.bytes.eq(dirty192_empty, generate_secret(""))
+
+    let zero137: [u8; 137] = [0; 137]
+    let dirty137: [u8; 137] = [0xA5; 137]
+    generate_secret_into(seed500, mut zero137)?
+    generate_secret_into(seed500, mut dirty137)?
+    assert std.bytes.eq(dirty137, zero137)
+
+    let zero137_short: [u8; 137] = [0; 137]
+    let dirty137_short: [u8; 137] = [0xA5; 137]
+    generate_secret_into("a", mut zero137_short)?
+    generate_secret_into("a", mut dirty137_short)?
+    assert std.bytes.eq(dirty137_short, zero137_short)
+}
+
+test "generate_secret_from_seed matches vectors and with_secret_and_seed equivalence" {
+    assert std.bytes.eq(generate_secret_from_seed(0), DEFAULT_SECRET)
+
+    assert_derived_secret(
+        0,
+        0x3575_37CC_B732_56EF,
+        0x493D_0B10_2B7B_EF36,
+        0xDD76_57EE_B3F4_7A08,
+        "dd7657eeb3f47a08493d0b102b7bef36",
+        [0xB8, 0xFE, 0x6C, 0x39, 0x23, 0xA4, 0x4B, 0xBE, 0x7C, 0x01, 0x81, 0x2C, 0xF7, 0x21, 0xAD, 0x1C],
+        [0x45, 0xCB, 0x3A, 0x8F, 0x95, 0x16, 0x04, 0x28, 0xAF, 0xD7, 0xFB, 0xCA, 0xBB, 0x4B, 0x40, 0x7E],
+    )
+    assert_derived_secret(
+        1,
+        0x349F_C114_870B_96D8,
+        0x1707_03F5_FE2A_DF7D,
+        0x9C97_F206_26A7_0F31,
+        "9c97f20626a70f31170703f5fe2adf7d",
+        [0xB9, 0xFE, 0x6C, 0x39, 0x23, 0xA4, 0x4B, 0xBE, 0x7B, 0x01, 0x81, 0x2C, 0xF7, 0x21, 0xAD, 0x1C],
+        [0x46, 0xCB, 0x3A, 0x8F, 0x95, 0x16, 0x04, 0x28, 0xAE, 0xD7, 0xFB, 0xCA, 0xBB, 0x4B, 0x40, 0x7E],
+    )
+    assert_derived_secret(
+        0x9E37_79B1_85EB_CA87,
+        0xD4F8_48E9_5DC3_D091,
+        0xDEFB_3791_D9A5_E3A7,
+        0xBB97_BB51_BC1E_AE1C,
+        "bb97bb51bc1eae1cdefb3791d9a5e3a7",
+        [0x3F, 0xC9, 0x58, 0xBF, 0xD4, 0x1D, 0x83, 0x5C, 0xF5, 0x36, 0x95, 0xA6, 0x45, 0xA8, 0x75, 0x7E],
+        [0xCC, 0x95, 0x26, 0x15, 0x47, 0x90, 0x3B, 0xC6, 0x28, 0x0D, 0x10, 0x45, 0x0A, 0xD2, 0x08, 0xE0],
+    )
+    assert_derived_secret(
+        std.u64.MAX,
+        0xB673_66F8_68F0_B074,
+        0xE6D5_C513_F6F3_1C88,
+        0x6373_BBB2_FA1F_7E4E,
+        "6373bbb2fa1f7e4ee6d5c513f6f31c88",
+        [0xB7, 0xFE, 0x6C, 0x39, 0x23, 0xA4, 0x4B, 0xBE, 0x7D, 0x01, 0x81, 0x2C, 0xF7, 0x21, 0xAD, 0x1C],
+        [0x44, 0xCB, 0x3A, 0x8F, 0x95, 0x16, 0x04, 0x28, 0xB0, 0xD7, 0xFB, 0xCA, 0xBB, 0x4B, 0x40, 0x7E],
+    )
+    assert_derived_secret(
+        0x9E37_79B1_85EB_CA8D,
+        0x27A7_33E1_8E77_792D,
+        0x6738_BE7F_3D12_29B6,
+        0xB4AD_6088_E3C2_3FE9,
+        "b4ad6088e3c23fe96738be7f3d1229b6",
+        [0x45, 0xC9, 0x58, 0xBF, 0xD4, 0x1D, 0x83, 0x5C, 0xEF, 0x36, 0x95, 0xA6, 0x45, 0xA8, 0x75, 0x7E],
+        [0xD2, 0x95, 0x26, 0x15, 0x47, 0x90, 0x3B, 0xC6, 0x22, 0x0D, 0x10, 0x45, 0x0A, 0xD2, 0x08, 0xE0],
+    )
+
+    let buf = sanity_buffer(2243)
+    let src = buf.view_of()
+    let seeds: [u64; 5] = [0, 1, 0x9E37_79B1_85EB_CA87, 0x9E37_79B1_85EB_CA8D, std.u64.MAX]
+    let lens: [u64; 13] = [0, 1, 3, 7, 16, 64, 128, 129, 240, 241, 512, 1024, 2243]
+    for seed in seeds {
+        let sec = generate_secret_from_seed(seed)
+        for len in lens {
+            let d = src[0..len]
+            assert hash64_with_secret_and_seed(d, sec, seed)? == hash64_with_seed(d, seed)
+            assert hash128_with_secret_and_seed(d, sec, seed)? == hash128_with_seed(d, seed)
+        }
+    }
+}
+
+test "Digest128 codecs support halves, Wide, BE/LE bytes and slices, write_into, and hex" {
+    assert Digest128.BYTES == 16
+    assert Digest128.HEX_LEN == 32
+
+    let d = Digest128.from_halves(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210)
+    assert d.high == 0x0123_4567_89AB_CDEF
+    assert d.low == 0xFEDC_BA98_7654_3210
+
+    let wide = d.to_wide()
+    assert wide.hi == d.high && wide.lo == d.low
+    assert Digest128.from_wide(wide) == d
+
+    let exp_be: [u8; 16] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+        0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
+    ]
+    let exp_le: [u8; 16] = [
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE,
+        0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01,
+    ]
+
+    let be = d.to_be_bytes()
+    assert std.bytes.eq(be, exp_be)
+    assert Digest128.from_be_bytes(be) == d
+    assert Digest128.from_be_slice(be)? == d
+
+    let le = d.to_le_bytes()
+    assert std.bytes.eq(le, exp_le)
+    assert Digest128.from_le_bytes(le) == d
+    assert Digest128.from_le_slice(le)? == d
+
+    let bad_buf: [u8; 17] = [0; 17]
+    assert check_be_slice_malformed(bad_buf[0..0])
+    assert check_be_slice_malformed(bad_buf[0..15])
+    assert check_be_slice_malformed(bad_buf)
+    assert check_le_slice_malformed(bad_buf[0..0])
+    assert check_le_slice_malformed(bad_buf[0..15])
+    assert check_le_slice_malformed(bad_buf)
+
+    let out16: [u8; 16] = [0; 16]
+    d.write_be_into(mut out16)
+    assert std.bytes.eq(out16, exp_be)
+    d.write_le_into(mut out16)
+    assert std.bytes.eq(out16, exp_le)
+
+    let sentinel: [u8; 4] = [0xA5, 0xA5, 0xA5, 0xA5]
+    let out20: [u8; 20] = [0xA5; 20]
+    d.write_be_into(mut out20)
+    assert std.bytes.eq(out20[0..16], exp_be)
+    assert std.bytes.eq(out20[16..20], sentinel)
+    d.write_le_into(mut out20)
+    assert std.bytes.eq(out20[0..16], exp_le)
+    assert std.bytes.eq(out20[16..20], sentinel)
+
+    let lower = "0123456789abcdeffedcba9876543210"
+    let upper = "0123456789ABCDEFFEDCBA9876543210"
+    let mixed = "0123456789AbCdEfFeDcBa9876543210"
+    assert d.to_hex() == lower
+    assert d.to_hex_in(.Lower) == lower
+    assert d.to_hex_in(.Upper) == upper
+    assert Digest128.from_hex(lower)? == d
+    assert Digest128.from_hex(upper)? == d
+    assert Digest128.from_hex(mixed)? == d
+
+    let small = Digest128.from_halves(0x0000_0000_0000_0001, 0x0000_0000_0000_000A)
+    assert small.to_hex() == "0000000000000001000000000000000a"
+    assert small.to_hex_in(.Upper) == "0000000000000001000000000000000A"
+    assert Digest128.from_hex("0000000000000001000000000000000a")? == small
+
+    assert check_hex_malformed("")
+    assert check_hex_malformed("0123456789abcdeffedcba987654321")
+    assert check_hex_malformed("0123456789abcdeffedcba98765432100")
+    assert check_hex_malformed("g123456789abcdeffedcba9876543210")
+    assert check_hex_malformed("0123456789abcdeffedcba987654321Z")
+    assert check_hex_malformed("0123456789abcdef fedcba987654321")
+    assert check_hex_malformed("0123456789abcdef/edcba9876543210")
+    assert check_hex_malformed("0123456789abcdef:edcba9876543210")
+}
+
+test "Digest128 hex handles all-zero, all-ones, and 32-byte multi-byte UTF-8 rejection" {
+    let zero = Digest128.default()
+    let zero_hex = "00000000000000000000000000000000"
+    assert zero.to_hex() == zero_hex
+    assert zero.to_hex_in(.Lower) == zero_hex
+    assert zero.to_hex_in(.Upper) == zero_hex
+    assert "$zero" == zero_hex
+    assert Digest128.from_hex(zero_hex)? == zero
+
+    let ones = Digest128.from_halves(std.u64.MAX, std.u64.MAX)
+    let ones_lower = "ffffffffffffffffffffffffffffffff"
+    let ones_upper = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+    assert ones.to_hex() == ones_lower
+    assert ones.to_hex_in(.Lower) == ones_lower
+    assert ones.to_hex_in(.Upper) == ones_upper
+    assert "$ones" == ones_lower
+    assert Digest128.from_hex(ones_lower)? == ones
+    assert Digest128.from_hex(ones_upper)? == ones
+
+    // 32-byte multi-byte UTF-8 inputs pass the length check and fail at the first invalid byte.
+    let lead_utf8 = "éééééééééééééééé"
+    assert lead_utf8.len() == Digest128.HEX_LEN
+    assert check_hex_malformed_at(lead_utf8, 0)
+
+    let trail_utf8 = "000000000000000000000000000000é"
+    assert trail_utf8.len() == Digest128.HEX_LEN
+    assert check_hex_malformed_at(trail_utf8, 30)
+
+    let emoji_utf8 = "🦀🦀🦀🦀🦀🦀🦀🦀"
+    assert emoji_utf8.len() == Digest128.HEX_LEN
+    assert check_hex_malformed_at(emoji_utf8, 0)
+}
+
+test "Digest128 derives Show, Eq, Ord, Default, and Hash for Map keys" {
+    let d_empty = hash128("")
+    let d_a = hash128("a")
+    let d_abc = hash128("abc")
+    let d_hw = hash128("hello world")
+
+    assert "$d_empty" == d_empty.to_hex()
+    assert std.text.show(d_hw) == d_hw.to_hex()
+    let leading_zero = Digest128.from_halves(0x0000_0000_0000_0001, 0x0000_0000_0000_000A)
+    assert "$leading_zero" == "0000000000000001000000000000000a"
+
+    assert d_empty == Digest128 { high: d_empty.high, low: d_empty.low }
+    assert d_empty != Digest128 { high: d_empty.high ^ 1, low: d_empty.low }
+    assert d_empty != Digest128 { high: d_empty.high, low: d_empty.low ^ 1 }
+
+    // Ordering compares `high` first, then `low` (`XXH128_cmp`).
+    let lo_hi_max_lo = Digest128.from_halves(1, std.u64.MAX)
+    let hi_hi_zero_lo = Digest128.from_halves(2, 0)
+    let same_hi_1 = Digest128.from_halves(5, 1)
+    let same_hi_2 = Digest128.from_halves(5, 2)
+    assert lo_hi_max_lo < hi_hi_zero_lo
+    assert lo_hi_max_lo <= hi_hi_zero_lo
+    assert hi_hi_zero_lo > lo_hi_max_lo
+    assert hi_hi_zero_lo >= lo_hi_max_lo
+    assert same_hi_1 < same_hi_2
+    assert same_hi_2 > same_hi_1
+    assert same_hi_1 <= same_hi_1 && same_hi_1 >= same_hi_1
+    assert !(same_hi_1 < same_hi_1) && !(same_hi_1 > same_hi_1)
+    assert std.Ord.cmp(lo_hi_max_lo, hi_hi_zero_lo) is .Less
+    assert std.Ord.cmp(same_hi_1, same_hi_1) is .Equal
+    assert std.Ord.cmp(same_hi_2, same_hi_1) is .Greater
+
+    let zero: Digest128 = std.Default.default()
+    assert zero.high == 0 && zero.low == 0
+    assert zero == Digest128 {}
+
+    let m = Map.new<Digest128, u64>()
+    m.insert(d_empty, 10)
+    m.insert(d_a, 20)
+    m.insert(d_abc, 30)
+    m.insert(d_hw, 40)
+    m.insert(same_hi_1, 51)
+    m.insert(same_hi_2, 52)
+    assert m.len() == 6
+    assert m.contains(d_empty) && m.get(d_empty)? == 10
+    assert m.contains(d_a) && m.get(d_a)? == 20
+    assert m.contains(d_abc) && m.get(d_abc)? == 30
+    assert m.contains(d_hw) && m.get(d_hw)? == 40
+    assert m.contains(same_hi_1) && m.get(same_hi_1)? == 51
+    assert m.contains(same_hi_2) && m.get(same_hi_2)? == 52
+    assert !m.contains(zero)
+
+    m.insert(d_abc, 300)
+    assert m.len() == 6
+    assert m.get(d_abc)? == 300
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_oneshot_zero_alloc(buf: [u8], sec: [u8]) -> (bool, u64) fails { Error, std.Malformed }
+    requires buf.len() >= 4096 && sec.len() >= SECRET_SIZE_MIN {
+    let seed: u64 = 0x9E37_79B1_85EB_CA87
+    let acc: u64 = 0
+    let ok = true
+
+    let short0 = buf[0..0]
+    let short3 = buf[0..3]
+    let short7 = buf[0..7]
+    let short14 = buf[0..14]
+    let mid64 = buf[0..64]
+    let mid200 = buf[0..200]
+    let mid240 = buf[0..240]
+    let long241 = buf[0..241]
+
+    acc ^= hash64(short0) ^ hash64(short3) ^ hash64(short7) ^ hash64(short14)
+    acc ^= hash64(mid64) ^ hash64(mid200) ^ hash64(mid240) ^ hash64(long241) ^ hash64(buf)
+
+    acc ^= hash64_with_seed(short14, seed) ^ hash64_with_seed(mid200, seed) ^ hash64_with_seed(buf, seed)
+    acc ^= hash64_with_secret(short14, sec)? ^ hash64_with_secret(mid200, sec)? ^ hash64_with_secret(buf, sec)?
+    acc ^= hash64_with_secret_and_seed(short14, sec, seed)? ^ hash64_with_secret_and_seed(mid200, sec, seed)?
+    acc ^= hash64_with_secret_and_seed(buf, sec, seed)?
+
+    let d0 = hash128(short0)
+    let d3 = hash128(short3)
+    let d14 = hash128(short14)
+    let d64 = hash128(mid64)
+    let d200 = hash128(mid200)
+    let d240 = hash128(mid240)
+    let d241 = hash128(long241)
+    let d4k = hash128(buf)
+    ok = ok && d3.low == hash64(short3) && d241.low == hash64(long241) && d4k.low == hash64(buf)
+    acc ^= d0.low ^ d0.high ^ d14.low ^ d64.high ^ d200.low ^ d240.high ^ d241.high ^ d4k.high
+
+    let ds1 = hash128_with_seed(short14, seed)
+    let ds2 = hash128_with_seed(mid200, seed)
+    let ds3 = hash128_with_seed(buf, seed)
+    let dc1 = hash128_with_secret(short14, sec)?
+    let dc2 = hash128_with_secret(buf, sec)?
+    let dcs1 = hash128_with_secret_and_seed(short14, sec, seed)?
+    let dcs2 = hash128_with_secret_and_seed(buf, sec, seed)?
+    ok = ok && dcs1 == ds1 && dcs2 == dc2
+    acc ^= ds1.low ^ ds2.high ^ ds3.low ^ dc1.high ^ dc2.low ^ dcs1.high ^ dcs2.high
+
+    let gen1 = generate_secret(buf[0..32])
+    let gen2 = generate_secret_from_seed(seed)
+    let gen_buf: [u8; 192] = [0; 192]
+    generate_secret_into(buf[0..32], mut gen_buf)?
+    ok = ok && std.bytes.eq(gen1, gen_buf)
+    acc ^= std.bytes.load_u64_le(gen1, 0) ^ std.bytes.load_u64_le(gen2, 184)
+
+    let be = d4k.to_be_bytes()
+    let le = d4k.to_le_bytes()
+    let w = d4k.to_wide()
+    let out_be: [u8; 16] = [0; 16]
+    let out_le: [u8; 16] = [0; 16]
+    d4k.write_be_into(mut out_be)
+    d4k.write_le_into(mut out_le)
+    let parsed_hex = try {
+        Digest128.from_hex("99aa06d3014798d86001c324468d497f")?
+    } catch {
+        std.Malformed { .. } => Digest128 {},
+    }
+    ok = ok
+        && Digest128.from_be_bytes(be) == d4k
+        && Digest128.from_le_bytes(le) == d4k
+        && Digest128.from_be_slice(out_be)? == d4k
+        && Digest128.from_le_slice(out_le)? == d4k
+        && Digest128.from_wide(w) == d4k
+        && Digest128.from_halves(d4k.high, d4k.low) == d4k
+        && parsed_hex == d0
+
+    (ok, acc)
+}
+
+test "one-shot hashing, secret generation, and Digest128 codecs allocate zero heap bytes" {
+    let buf = sanity_buffer(4096)
+    let sec = generate_secret("bench-secret")
+    let (ok, acc) = check_oneshot_zero_alloc(buf.view_of(), sec)?
+    assert ok
+    assert acc != 0
+}

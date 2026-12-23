@@ -1,0 +1,838 @@
+/// Streaming XXH3-64 (`Hasher64`) and XXH3-128 (`Hasher128`) hashers matching
+/// Cyan4973/xxHash v0.8.4 (`XXH3_state_t`, `XXH3_64bits_*`, `XXH3_128bits_*`).
+///
+/// Default, seeded, and custom secrets up to [[SECRET_DEFAULT_SIZE]] (192 bytes) are
+/// stored inline with zero heap allocation; longer custom secrets spill to a `Vec<u8>`.
+namespace xxh3
+
+/// Secret backing mode for [[StreamState]].
+@derive(Copy, Eq)
+priv enum SecretKind {
+    Default,
+    Inline,
+    Heap,
+}
+
+/// Shared internal streaming state backing [[Hasher64]] and [[Hasher128]].
+///
+/// Storing `secret_buf` directly on the struct lets `.Inline` secrets borrow
+/// `s.secret_buf[0..s.secret_len]` in place without copying 192 bytes on every `update()`.
+/// Affine (not `Copy`): Blood provides `.clone()` automatically to fork a live stream.
+priv struct StreamState {
+    priv acc: [u64; 8],
+    priv buf: [u8; 256],
+    priv buf_len: u64,
+    priv stripes_so_far: u64,
+    priv stripes_per_block: u64,
+    priv secret_limit: u64,
+    priv total_len: u64,
+    priv seed: u64,
+    priv secret_len: u64,
+    priv secret_buf: [u8; 192],
+    priv secret_heap: Vec<u8>,
+    priv secret_kind: SecretKind,
+    priv use_seed: bool,
+    priv is_derived_seed: bool,
+    priv has_flushed: bool,
+}
+
+/// Copies exactly 64 bytes from `src[src_off..src_off + 64]` to `dst[dst_off..dst_off + 64]`
+/// using two 32-byte SIMD transfers with zero branching or out-of-line calls.
+@inline(always)
+@overflow(wrap)
+priv fn copy_64(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64) {
+    if dst_off > dst.len() || dst.len() - dst_off < 64 {
+        return
+    }
+    if src_off > src.len() || src.len() - src_off < 64 {
+        return
+    }
+    std.simd.u8x32.store(std.simd.u8x32.load(src, src_off), mut dst, dst_off)
+    std.simd.u8x32.store(std.simd.u8x32.load(src, src_off + 32), mut dst, dst_off + 32)
+}
+
+/// Inline byte copy specialized for `<= 256`-byte internal buffer transfers.
+///
+/// Uses overlapping SIMD/scalar transfers up to 64 bytes and an inline 64-byte SIMD loop
+/// above 64 bytes so hot `update()` paths avoid out-of-line `copy_bytes_bulk` calls.
+@inline(always)
+@overflow(wrap)
+priv fn copy_buf_bytes(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, count: u64) {
+    if count == 0 || dst_off > dst.len() || count > dst.len() - dst_off {
+        return
+    }
+    if src_off > src.len() || count > src.len() - src_off {
+        return
+    }
+    if count >= 64 {
+        let i: u64 = 0
+        let end64 = count - 64
+        while i <= end64 {
+            std.simd.u8x32.store(std.simd.u8x32.load(src, src_off + i), mut dst, dst_off + i)
+            std.simd.u8x32.store(std.simd.u8x32.load(src, src_off + i + 32), mut dst, dst_off + i + 32)
+            i += 64
+        }
+        if i < count {
+            let tail = count - 64
+            std.simd.u8x32.store(std.simd.u8x32.load(src, src_off + tail), mut dst, dst_off + tail)
+            std.simd.u8x32.store(std.simd.u8x32.load(src, src_off + tail + 32), mut dst, dst_off + tail + 32)
+        }
+    } else if count >= 32 {
+        let tail = count - 32
+        std.simd.u8x32.store(std.simd.u8x32.load(src, src_off), mut dst, dst_off)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, src_off + tail), mut dst, dst_off + tail)
+    } else if count >= 16 {
+        let tail = count - 16
+        std.simd.u8x16.store(std.simd.u8x16.load(src, src_off), mut dst, dst_off)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, src_off + tail), mut dst, dst_off + tail)
+    } else if count >= 8 {
+        let tail = count - 8
+        std.bytes.store_u64_le_slice(mut dst, dst_off, std.bytes.load_u64_le(src, src_off))
+        std.bytes.store_u64_le_slice(mut dst, dst_off + tail, std.bytes.load_u64_le(src, src_off + tail))
+    } else if count >= 4 {
+        let tail = count - 4
+        std.bytes.store_u32_le_slice(mut dst, dst_off, std.bytes.load_u32_le(src, src_off))
+        std.bytes.store_u32_le_slice(mut dst, dst_off + tail, std.bytes.load_u32_le(src, src_off + tail))
+    } else if count >= 2 {
+        dst[dst_off] = src[src_off]
+        dst[dst_off + 1] = src[src_off + 1]
+        dst[dst_off + count - 1] = src[src_off + count - 1]
+    } else {
+        dst[dst_off] = src[src_off]
+    }
+}
+
+/// Copies a validated custom secret into `s`'s inline buffer (when `<= 192` bytes) or heap
+/// backing (when `> 192` bytes).
+priv fn state_store_custom_secret(mut s: StreamState, secret: [u8]) {
+    let len = secret.len()
+    s.secret_len = len
+    if len <= SECRET_DEFAULT_SIZE {
+        let _ = std.slice.copy_bytes(mut s.secret_buf[0..len], secret)
+        s.secret_heap = Vec.new<u8>()
+        s.secret_kind = .Inline
+    } else {
+        s.secret_heap = std.slice.to_vec(secret)
+        s.secret_kind = .Heap
+    }
+}
+
+/// Constructs a fresh default-secret [[StreamState]] (`XXH3_*_reset`).
+priv fn state_new() -> StreamState {
+    let secret_limit = SECRET_DEFAULT_SIZE - STRIPE_LEN
+    StreamState {
+        acc: init_acc(),
+        buf: [0; 256],
+        buf_len: 0,
+        stripes_so_far: 0,
+        stripes_per_block: secret_limit / SECRET_CONSUME_RATE,
+        secret_limit,
+        total_len: 0,
+        seed: 0,
+        secret_len: SECRET_DEFAULT_SIZE,
+        secret_buf: [0; 192],
+        secret_heap: Vec.new<u8>(),
+        secret_kind: .Default,
+        use_seed: false,
+        is_derived_seed: false,
+        has_flushed: false,
+    }
+}
+
+/// Constructs a seeded [[StreamState]] (`XXH3_*_reset_withSeed`).
+priv fn state_with_seed(seed: u64) -> StreamState {
+    if seed == 0 {
+        return state_new()
+    }
+    let secret_limit = SECRET_DEFAULT_SIZE - STRIPE_LEN
+    StreamState {
+        acc: init_acc(),
+        buf: [0; 256],
+        buf_len: 0,
+        stripes_so_far: 0,
+        stripes_per_block: secret_limit / SECRET_CONSUME_RATE,
+        secret_limit,
+        total_len: 0,
+        seed,
+        secret_len: SECRET_DEFAULT_SIZE,
+        secret_buf: derive_secret(seed),
+        secret_heap: Vec.new<u8>(),
+        secret_kind: .Inline,
+        use_seed: true,
+        is_derived_seed: true,
+        has_flushed: false,
+    }
+}
+
+/// Constructs a custom-secret [[StreamState]] (`XXH3_*_reset_withSecret`).
+priv fn state_with_secret(secret: [u8]) -> StreamState fails { Error } {
+    check_secret_len(secret.len())?
+    let s = state_new()
+    let secret_limit = secret.len() - STRIPE_LEN
+    s.secret_limit = secret_limit
+    s.stripes_per_block = secret_limit / SECRET_CONSUME_RATE
+    state_store_custom_secret(mut s, secret)
+    s
+}
+
+/// Constructs a custom-secret-and-seed [[StreamState]] (`XXH3_*_reset_withSecretandSeed`).
+priv fn state_with_secret_and_seed(secret: [u8], seed: u64) -> StreamState fails { Error } {
+    check_secret_len(secret.len())?
+    let s = state_new()
+    let secret_limit = secret.len() - STRIPE_LEN
+    s.secret_limit = secret_limit
+    s.stripes_per_block = secret_limit / SECRET_CONSUME_RATE
+    s.seed = seed
+    s.use_seed = true
+    state_store_custom_secret(mut s, secret)
+    s
+}
+
+/// Resets accumulated streaming state while preserving the configured seed and secret.
+@inline(always)
+priv fn state_reset(mut s: StreamState) {
+    s.acc = init_acc()
+    s.buf_len = 0
+    s.stripes_so_far = 0
+    s.total_len = 0
+    s.has_flushed = false
+}
+
+/// Resets `s` to the default unseeded configuration (`XXH3_*_reset`).
+priv fn state_reset_default(mut s: StreamState) {
+    let secret_limit = SECRET_DEFAULT_SIZE - STRIPE_LEN
+    s.acc = init_acc()
+    s.buf_len = 0
+    s.stripes_so_far = 0
+    s.secret_limit = secret_limit
+    s.stripes_per_block = secret_limit / SECRET_CONSUME_RATE
+    s.total_len = 0
+    s.seed = 0
+    s.secret_len = SECRET_DEFAULT_SIZE
+    s.secret_heap = Vec.new<u8>()
+    s.secret_kind = .Default
+    s.use_seed = false
+    s.is_derived_seed = false
+    s.has_flushed = false
+}
+
+/// Resets `s` with `seed`, reusing the derived secret when `seed` is unchanged
+/// (`XXH3_*_reset_withSeed`). Passing `0` resets to the default unseeded configuration.
+priv fn state_reset_with_seed(mut s: StreamState, seed: u64) {
+    if seed == 0 {
+        state_reset_default(mut s)
+        return
+    }
+    if !s.is_derived_seed || s.seed != seed {
+        s.secret_buf = derive_secret(seed)
+        s.secret_len = SECRET_DEFAULT_SIZE
+        s.secret_heap = Vec.new<u8>()
+        s.secret_kind = .Inline
+    }
+    let secret_limit = SECRET_DEFAULT_SIZE - STRIPE_LEN
+    s.acc = init_acc()
+    s.buf_len = 0
+    s.stripes_so_far = 0
+    s.secret_limit = secret_limit
+    s.stripes_per_block = secret_limit / SECRET_CONSUME_RATE
+    s.total_len = 0
+    s.seed = seed
+    s.use_seed = true
+    s.is_derived_seed = true
+    s.has_flushed = false
+}
+
+/// Resets `s` with a custom `secret` (`XXH3_*_reset_withSecret`). Leaves `s` untouched on
+/// [[Error.SecretTooShort]].
+priv fn state_reset_with_secret(mut s: StreamState, secret: [u8]) fails { Error } {
+    check_secret_len(secret.len())?
+    let secret_limit = secret.len() - STRIPE_LEN
+    s.acc = init_acc()
+    s.buf_len = 0
+    s.stripes_so_far = 0
+    s.secret_limit = secret_limit
+    s.stripes_per_block = secret_limit / SECRET_CONSUME_RATE
+    s.total_len = 0
+    s.seed = 0
+    s.use_seed = false
+    s.is_derived_seed = false
+    s.has_flushed = false
+    state_store_custom_secret(mut s, secret)
+}
+
+/// Resets `s` with a custom `secret` and `seed` (`XXH3_*_reset_withSecretandSeed`). Leaves
+/// `s` untouched on [[Error.SecretTooShort]].
+priv fn state_reset_with_secret_and_seed(mut s: StreamState, secret: [u8], seed: u64) fails { Error } {
+    check_secret_len(secret.len())?
+    let secret_limit = secret.len() - STRIPE_LEN
+    s.acc = init_acc()
+    s.buf_len = 0
+    s.stripes_so_far = 0
+    s.secret_limit = secret_limit
+    s.stripes_per_block = secret_limit / SECRET_CONSUME_RATE
+    s.total_len = 0
+    s.seed = seed
+    s.use_seed = true
+    s.is_derived_seed = false
+    s.has_flushed = false
+    state_store_custom_secret(mut s, secret)
+}
+
+/// Fast overflow update path for 192-byte secrets (default and seeded hashers).
+///
+/// Keeps all 8 accumulators in registers across buffer flush and full-block consumption,
+/// reusing the 2× unrolled 1024-byte block kernel from one-shot `hash_long_loop`.
+@inline(never)
+@overflow(wrap)
+priv fn state_update_long_192(
+    mut acc: [u64; 8],
+    mut buf: [u8; 256],
+    mut buf_len: u64,
+    mut stripes_so_far: u64,
+    secret: [u8],
+    data: [u8],
+) {
+    let len = data.len()
+    if buf_len > INTERNAL_BUFFER_SIZE || len <= INTERNAL_BUFFER_SIZE - buf_len || secret.len() < SECRET_DEFAULT_SIZE {
+        return
+    }
+    let a0 = acc[0]
+    let a1 = acc[1]
+    let a2 = acc[2]
+    let a3 = acc[3]
+    let a4 = acc[4]
+    let a5 = acc[5]
+    let a6 = acc[6]
+    let a7 = acc[7]
+
+    let at: u64 = 0
+    if buf_len > 0 {
+        let load_size = INTERNAL_BUFFER_SIZE - buf_len
+        if load_size > 0 {
+            copy_buf_bytes(mut buf, buf_len, data, 0, load_size)
+        }
+        at = load_size
+        consume_buf_192_lanes(
+            mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+            mut stripes_so_far,
+            buf,
+            secret,
+        )
+        buf_len = 0
+    }
+
+    if len - at > INTERNAL_BUFFER_SIZE {
+        let nb_stripes = (len - 1 - at) / STRIPE_LEN
+        at = consume_stripes_192_lanes(
+            mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+            mut stripes_so_far,
+            data,
+            at,
+            nb_stripes,
+            secret,
+        )
+        // Retain the last consumed stripe at the tail of `buf` so `state_digest_long`
+        // can assemble the final 64-byte stripe if fewer than 64 bytes remain buffered.
+        copy_64(mut buf, INTERNAL_BUFFER_SIZE - STRIPE_LEN, data, at - STRIPE_LEN)
+    }
+
+    acc[0] = a0
+    acc[1] = a1
+    acc[2] = a2
+    acc[3] = a3
+    acc[4] = a4
+    acc[5] = a5
+    acc[6] = a6
+    acc[7] = a7
+
+    let rem = len - at
+    copy_buf_bytes(mut buf, 0, data, at, rem)
+    buf_len = rem
+}
+
+/// General overflow update path for custom secrets whose length differs from 192 bytes.
+@inline(never)
+@overflow(wrap)
+priv fn state_update_long_custom(
+    mut acc: [u64; 8],
+    mut buf: [u8; 256],
+    mut buf_len: u64,
+    mut stripes_so_far: u64,
+    stripes_per_block: u64,
+    secret: [u8],
+    secret_limit: u64,
+    data: [u8],
+) {
+    let len = data.len()
+    if buf_len > INTERNAL_BUFFER_SIZE || len <= INTERNAL_BUFFER_SIZE - buf_len || secret.len() < SECRET_SIZE_MIN {
+        return
+    }
+    let a0 = acc[0]
+    let a1 = acc[1]
+    let a2 = acc[2]
+    let a3 = acc[3]
+    let a4 = acc[4]
+    let a5 = acc[5]
+    let a6 = acc[6]
+    let a7 = acc[7]
+
+    let at: u64 = 0
+    if buf_len > 0 {
+        let load_size = INTERNAL_BUFFER_SIZE - buf_len
+        if load_size > 0 {
+            copy_buf_bytes(mut buf, buf_len, data, 0, load_size)
+        }
+        at = load_size
+        let _ = consume_stripes_lanes(
+            mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+            mut stripes_so_far,
+            stripes_per_block,
+            buf,
+            0,
+            INTERNAL_BUFFER_STRIPES,
+            secret,
+            secret_limit,
+        )
+        buf_len = 0
+    }
+
+    if len - at > INTERNAL_BUFFER_SIZE {
+        let nb_stripes = (len - 1 - at) / STRIPE_LEN
+        at = consume_stripes_lanes(
+            mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+            mut stripes_so_far,
+            stripes_per_block,
+            data,
+            at,
+            nb_stripes,
+            secret,
+            secret_limit,
+        )
+        copy_64(mut buf, INTERNAL_BUFFER_SIZE - STRIPE_LEN, data, at - STRIPE_LEN)
+    }
+
+    acc[0] = a0
+    acc[1] = a1
+    acc[2] = a2
+    acc[3] = a3
+    acc[4] = a4
+    acc[5] = a5
+    acc[6] = a6
+    acc[7] = a7
+
+    let rem = len - at
+    copy_buf_bytes(mut buf, 0, data, at, rem)
+    buf_len = rem
+}
+
+/// Dispatches overflow updates for non-default (`.Inline` / `.Heap`) secrets.
+@inline(never)
+priv fn state_update_overflow_nondefault(mut s: StreamState, data: [u8]) {
+    match s.secret_kind {
+        .Default => state_update_long_192(
+            mut s.acc,
+            mut s.buf,
+            mut s.buf_len,
+            mut s.stripes_so_far,
+            DEFAULT_SECRET,
+            data,
+        ),
+        .Inline => {
+            let sec_len = s.secret_len
+            if sec_len == SECRET_DEFAULT_SIZE {
+                state_update_long_192(
+                    mut s.acc,
+                    mut s.buf,
+                    mut s.buf_len,
+                    mut s.stripes_so_far,
+                    s.secret_buf,
+                    data,
+                )
+            } else {
+                state_update_long_custom(
+                    mut s.acc,
+                    mut s.buf,
+                    mut s.buf_len,
+                    mut s.stripes_so_far,
+                    s.stripes_per_block,
+                    s.secret_buf[0..sec_len],
+                    s.secret_limit,
+                    data,
+                )
+            }
+        }
+        .Heap => state_update_long_custom(
+            mut s.acc,
+            mut s.buf,
+            mut s.buf_len,
+            mut s.stripes_so_far,
+            s.stripes_per_block,
+            s.secret_heap,
+            s.secret_limit,
+            data,
+        ),
+    }
+}
+
+/// Feeds `data` into `s` (`XXH3_update`).
+///
+/// Kept small and `@inline` so buffered small-chunk updates execute inline without a
+/// stack frame or function call, branching directly to [[state_update_long_192]] for
+/// default-secret overflow updates.
+@inline
+@overflow(wrap)
+priv fn state_update(mut s: StreamState, data: [u8]) {
+    let len = data.len()
+    if len == 0 {
+        return
+    }
+    s.total_len += len
+
+    let buf_len = s.buf_len
+    if buf_len <= INTERNAL_BUFFER_SIZE && len <= INTERNAL_BUFFER_SIZE - buf_len {
+        copy_buf_bytes(mut s.buf, buf_len, data, 0, len)
+        s.buf_len = buf_len + len
+        return
+    }
+
+    s.has_flushed = true
+    if s.secret_kind == .Default {
+        state_update_long_192(
+            mut s.acc,
+            mut s.buf,
+            mut s.buf_len,
+            mut s.stripes_so_far,
+            DEFAULT_SECRET,
+            data,
+        )
+    } else {
+        state_update_overflow_nondefault(mut s, data)
+    }
+}
+
+/// Non-destructively finishes long-input stripe accumulation into a fresh accumulator copy
+/// (`XXH3_digest_long`).
+@inline(never)
+@overflow(wrap)
+priv fn state_digest_long(s: StreamState, secret: [u8]) -> [u64; 8] {
+    let acc = s.acc
+    let buf_len = s.buf_len
+    if buf_len == 0 || buf_len > INTERNAL_BUFFER_SIZE || secret.len() < SECRET_SIZE_MIN {
+        return acc
+    }
+    let a0 = acc[0]
+    let a1 = acc[1]
+    let a2 = acc[2]
+    let a3 = acc[3]
+    let a4 = acc[4]
+    let a5 = acc[5]
+    let a6 = acc[6]
+    let a7 = acc[7]
+
+    if buf_len >= STRIPE_LEN {
+        let nb_stripes = (buf_len - 1) / STRIPE_LEN
+        if nb_stripes > 0 {
+            let stripes_so_far = s.stripes_so_far
+            let _ = consume_stripes_lanes(
+                mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+                mut stripes_so_far,
+                s.stripes_per_block,
+                s.buf,
+                0,
+                nb_stripes,
+                secret,
+                s.secret_limit,
+            )
+        }
+        accumulate_one_stripe_lanes(
+            mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+            s.buf,
+            buf_len - STRIPE_LEN,
+            secret,
+            s.secret_limit - SECRET_LASTACC_START,
+        )
+    } else {
+        let last_stripe: [u8; 64] = [0; 64]
+        let catchup = STRIPE_LEN - buf_len
+        copy_buf_bytes(mut last_stripe, 0, s.buf, INTERNAL_BUFFER_SIZE - catchup, catchup)
+        copy_buf_bytes(mut last_stripe, catchup, s.buf, 0, buf_len)
+        accumulate_one_stripe_lanes(
+            mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7,
+            last_stripe,
+            0,
+            secret,
+            s.secret_limit - SECRET_LASTACC_START,
+        )
+    }
+    [a0, a1, a2, a3, a4, a5, a6, a7]
+}
+
+/// Computes the 64-bit digest of everything absorbed by `s` without mutating `s`
+/// (`XXH3_64bits_digest`).
+priv fn state_finish64(s: StreamState) -> u64 {
+    if s.has_flushed || s.total_len > MIDSIZE_MAX {
+        match s.secret_kind {
+            .Default => {
+                let acc = state_digest_long(s, DEFAULT_SECRET)
+                finalize_long_64(acc, DEFAULT_SECRET, s.total_len)
+            }
+            .Inline => {
+                let secret = s.secret_buf[0..s.secret_len]
+                let acc = state_digest_long(s, secret)
+                finalize_long_64(acc, secret, s.total_len)
+            }
+            .Heap => {
+                let acc = state_digest_long(s, s.secret_heap)
+                finalize_long_64(acc, s.secret_heap, s.total_len)
+            }
+        }
+    } else if s.use_seed {
+        hash64_short_or_mid(s.buf[0..s.total_len], DEFAULT_SECRET, s.seed)
+    } else {
+        match s.secret_kind {
+            .Default => hash64_short_or_mid_unseeded(s.buf[0..s.total_len], DEFAULT_SECRET),
+            .Inline => hash64_short_or_mid_unseeded(s.buf[0..s.total_len], s.secret_buf[0..s.secret_len]),
+            .Heap => hash64_short_or_mid_unseeded(s.buf[0..s.total_len], s.secret_heap),
+        }
+    }
+}
+
+/// Computes the 128-bit digest of everything absorbed by `s` without mutating `s`
+/// (`XXH3_128bits_digest`).
+priv fn state_finish128(s: StreamState) -> Digest128 {
+    if s.has_flushed || s.total_len > MIDSIZE_MAX {
+        match s.secret_kind {
+            .Default => {
+                let acc = state_digest_long(s, DEFAULT_SECRET)
+                finalize_long_128(acc, DEFAULT_SECRET, s.total_len)
+            }
+            .Inline => {
+                let secret = s.secret_buf[0..s.secret_len]
+                let acc = state_digest_long(s, secret)
+                finalize_long_128(acc, secret, s.total_len)
+            }
+            .Heap => {
+                let acc = state_digest_long(s, s.secret_heap)
+                finalize_long_128(acc, s.secret_heap, s.total_len)
+            }
+        }
+    } else if s.use_seed {
+        hash128_short_or_mid(s.buf[0..s.total_len], DEFAULT_SECRET, s.seed)
+    } else {
+        match s.secret_kind {
+            .Default => hash128_short_or_mid_unseeded(s.buf[0..s.total_len], DEFAULT_SECRET),
+            .Inline => hash128_short_or_mid_unseeded(s.buf[0..s.total_len], s.secret_buf[0..s.secret_len]),
+            .Heap => hash128_short_or_mid_unseeded(s.buf[0..s.total_len], s.secret_heap),
+        }
+    }
+}
+
+/// Returns the total byte count absorbed by `s` (wrapping mod `2^64`).
+@inline
+priv fn state_total_bytes(s: StreamState) -> u64 {
+    s.total_len
+}
+
+/// Streaming 64-bit XXH3 hasher (`XXH3_64bits_*`).
+///
+/// Implements [[std.Default]] and [[std.hash.Hasher]]. Calling [[Hasher64.finish]] leaves
+/// the hasher intact so callers can read intermediate digests or keep calling
+/// [[Hasher64.update]], and `.clone()` forks the stream cleanly.
+pub struct Hasher64 {
+    priv state: StreamState,
+}
+
+/// Creates a new [[Hasher64]] using [[DEFAULT_SECRET]] and seed `0`.
+@inline
+pub fn Hasher64.new() -> Hasher64 {
+    Hasher64 { state: state_new() }
+}
+
+/// Creates a new [[Hasher64]] initialized with `seed` (`XXH3_64bits_reset_withSeed`).
+@inline
+pub fn Hasher64.with_seed(seed: u64) -> Hasher64 {
+    Hasher64 { state: state_with_seed(seed) }
+}
+
+/// Creates a new [[Hasher64]] initialized with a custom `secret`
+/// (`XXH3_64bits_reset_withSecret`). Fails with [[Error.SecretTooShort]] when
+/// `secret.len() < SECRET_SIZE_MIN`.
+@inline
+pub fn Hasher64.with_secret(secret: [u8]) -> Hasher64 fails { Error } {
+    Hasher64 { state: state_with_secret(secret)? }
+}
+
+/// Creates a new [[Hasher64]] initialized with both a custom `secret` and `seed`
+/// (`XXH3_64bits_reset_withSecretandSeed`).
+///
+/// Streams up to 240 bytes hash with `seed` and [[DEFAULT_SECRET]]; longer streams use
+/// `secret`. Fails with [[Error.SecretTooShort]] when `secret.len() < SECRET_SIZE_MIN`.
+@inline
+pub fn Hasher64.with_secret_and_seed(secret: [u8], seed: u64) -> Hasher64 fails { Error } {
+    Hasher64 { state: state_with_secret_and_seed(secret, seed)? }
+}
+
+/// Feeds `data` into `h` (`XXH3_64bits_update`).
+@inline
+pub fn Hasher64.update(mut h: Hasher64, data: [u8]) {
+    state_update(mut h.state, data)
+}
+
+/// Returns the 64-bit digest of all bytes fed into `h` so far without altering `h`
+/// (`XXH3_64bits_digest`).
+@inline
+pub fn Hasher64.finish(h: Hasher64) -> u64 {
+    state_finish64(h.state)
+}
+
+/// Returns the total number of bytes fed into `h` since creation or the last reset
+/// (wrapping mod `2^64`).
+@inline
+pub fn Hasher64.total_bytes(h: Hasher64) -> u64 {
+    state_total_bytes(h.state)
+}
+
+/// Resets `h` to its empty initial state while preserving its configured seed and secret.
+///
+/// Use [[Hasher64.reset_with_seed]] with `0` to switch back to the default unseeded secret.
+@inline
+pub fn Hasher64.reset(mut h: Hasher64) {
+    state_reset(mut h.state)
+}
+
+/// Resets `h` with `seed`, avoiding secret re-derivation when `seed` is unchanged
+/// (`XXH3_64bits_reset_withSeed`). Passing `0` resets to the default unseeded configuration.
+@inline
+pub fn Hasher64.reset_with_seed(mut h: Hasher64, seed: u64) {
+    state_reset_with_seed(mut h.state, seed)
+}
+
+/// Resets `h` with a custom `secret` (`XXH3_64bits_reset_withSecret`). Leaves `h`
+/// unchanged if `secret.len() < SECRET_SIZE_MIN`.
+@inline
+pub fn Hasher64.reset_with_secret(mut h: Hasher64, secret: [u8]) fails { Error } {
+    state_reset_with_secret(mut h.state, secret)?
+}
+
+/// Resets `h` with both a custom `secret` and `seed`
+/// (`XXH3_64bits_reset_withSecretandSeed`).
+///
+/// Streams up to 240 bytes hash with `seed` and [[DEFAULT_SECRET]]; longer streams use
+/// `secret`. Leaves `h` unchanged if `secret.len() < SECRET_SIZE_MIN`.
+@inline
+pub fn Hasher64.reset_with_secret_and_seed(mut h: Hasher64, secret: [u8], seed: u64) fails { Error } {
+    state_reset_with_secret_and_seed(mut h.state, secret, seed)?
+}
+
+impl std.Default for Hasher64 {
+    fn default() -> Hasher64 {
+        Hasher64.new()
+    }
+}
+
+impl std.hash.Hasher for Hasher64 {
+    fn update(mut h: Hasher64, bytes: [u8]) {
+        Hasher64.update(mut h, bytes)
+    }
+
+    fn finish(h: Hasher64) -> u64 {
+        Hasher64.finish(h)
+    }
+}
+
+/// Streaming 128-bit XXH3 hasher (`XXH3_128bits_*`).
+///
+/// Implements [[std.Default]]. Calling [[Hasher128.finish]] leaves the hasher intact so
+/// callers can read intermediate digests or keep calling [[Hasher128.update]], and
+/// `.clone()` forks the stream cleanly.
+pub struct Hasher128 {
+    priv state: StreamState,
+}
+
+/// Creates a new [[Hasher128]] using [[DEFAULT_SECRET]] and seed `0`.
+@inline
+pub fn Hasher128.new() -> Hasher128 {
+    Hasher128 { state: state_new() }
+}
+
+/// Creates a new [[Hasher128]] initialized with `seed` (`XXH3_128bits_reset_withSeed`).
+@inline
+pub fn Hasher128.with_seed(seed: u64) -> Hasher128 {
+    Hasher128 { state: state_with_seed(seed) }
+}
+
+/// Creates a new [[Hasher128]] initialized with a custom `secret`
+/// (`XXH3_128bits_reset_withSecret`). Fails with [[Error.SecretTooShort]] when
+/// `secret.len() < SECRET_SIZE_MIN`.
+@inline
+pub fn Hasher128.with_secret(secret: [u8]) -> Hasher128 fails { Error } {
+    Hasher128 { state: state_with_secret(secret)? }
+}
+
+/// Creates a new [[Hasher128]] initialized with both a custom `secret` and `seed`
+/// (`XXH3_128bits_reset_withSecretandSeed`).
+///
+/// Streams up to 240 bytes hash with `seed` and [[DEFAULT_SECRET]]; longer streams use
+/// `secret`. Fails with [[Error.SecretTooShort]] when `secret.len() < SECRET_SIZE_MIN`.
+@inline
+pub fn Hasher128.with_secret_and_seed(secret: [u8], seed: u64) -> Hasher128 fails { Error } {
+    Hasher128 { state: state_with_secret_and_seed(secret, seed)? }
+}
+
+/// Feeds `data` into `h` (`XXH3_128bits_update`).
+@inline
+pub fn Hasher128.update(mut h: Hasher128, data: [u8]) {
+    state_update(mut h.state, data)
+}
+
+/// Returns the 128-bit [[Digest128]] of all bytes fed into `h` so far without altering `h`
+/// (`XXH3_128bits_digest`).
+@inline
+pub fn Hasher128.finish(h: Hasher128) -> Digest128 {
+    state_finish128(h.state)
+}
+
+/// Returns the total number of bytes fed into `h` since creation or the last reset
+/// (wrapping mod `2^64`).
+@inline
+pub fn Hasher128.total_bytes(h: Hasher128) -> u64 {
+    state_total_bytes(h.state)
+}
+
+/// Resets `h` to its empty initial state while preserving its configured seed and secret.
+///
+/// Use [[Hasher128.reset_with_seed]] with `0` to switch back to the default unseeded secret.
+@inline
+pub fn Hasher128.reset(mut h: Hasher128) {
+    state_reset(mut h.state)
+}
+
+/// Resets `h` with `seed`, avoiding secret re-derivation when `seed` is unchanged
+/// (`XXH3_128bits_reset_withSeed`). Passing `0` resets to the default unseeded configuration.
+@inline
+pub fn Hasher128.reset_with_seed(mut h: Hasher128, seed: u64) {
+    state_reset_with_seed(mut h.state, seed)
+}
+
+/// Resets `h` with a custom `secret` (`XXH3_128bits_reset_withSecret`). Leaves `h`
+/// unchanged if `secret.len() < SECRET_SIZE_MIN`.
+@inline
+pub fn Hasher128.reset_with_secret(mut h: Hasher128, secret: [u8]) fails { Error } {
+    state_reset_with_secret(mut h.state, secret)?
+}
+
+/// Resets `h` with both a custom `secret` and `seed`
+/// (`XXH3_128bits_reset_withSecretandSeed`).
+///
+/// Streams up to 240 bytes hash with `seed` and [[DEFAULT_SECRET]]; longer streams use
+/// `secret`. Leaves `h` unchanged if `secret.len() < SECRET_SIZE_MIN`.
+@inline
+pub fn Hasher128.reset_with_secret_and_seed(mut h: Hasher128, secret: [u8], seed: u64) fails { Error } {
+    state_reset_with_secret_and_seed(mut h.state, secret, seed)?
+}
+
+impl std.Default for Hasher128 {
+    fn default() -> Hasher128 {
+        Hasher128.new()
+    }
+}

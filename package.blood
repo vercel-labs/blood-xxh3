@@ -1,5 +1,8 @@
-/// `xxh3`: pure-Blood implementation of the XXH3 non-cryptographic hash algorithm (64-bit and 128-bit).
+/// `xxh3`: pure-Blood implementation of the XXH3 non-cryptographic hash algorithm
+/// (64-bit `XXH3_64bits` and 128-bit `XXH3_128bits` / `XXH128` variants).
+/// Pure computation: no capabilities, no FFI, and zero `unsafe`.
 Package {
     name: "xxh3"
     version: "0.1.0"
+    caps: []
 }
