@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  check-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-15
+          - name: Linux x86_64
+            os: ubuntu-24.04
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure Clang 16+ is available
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "${BLOOD_VERSION}"
+          rm -f /tmp/install-blood.sh
+
+      - name: Add Blood to PATH
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check
+        run: blood check
+
+      - name: Lint (Lexicon)
+        run: blood lint
+
+      - name: Test (dev)
+        run: blood test
+
+      - name: Test (release)
+        run: blood test --release
+
+      - name: Test (release + guard)
+        run: blood test --release --guard
+
+      - name: Test (release + ASan)
+        run: blood test --release --asan
+
+      - name: Test (release + UBSan)
+        run: blood test --release --ubsan
